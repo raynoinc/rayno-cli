@@ -11,6 +11,7 @@ set -uo pipefail
 INSTALL_ROOT=${RAYNO_INSTALL_ROOT:-/opt}
 REGISTRY_DEFAULT=ghcr.io/raynoinc
 COMPOSE_MIN=2.20.0
+RCLONE_IMAGE=rclone/rclone:1.76.1
 PORT_QUESTION='Port the frontend listens on inside its container'
 
 # ---------------------------------------------------------------- input
@@ -29,6 +30,12 @@ valid_image() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]]; }
 valid_optional_image() { [[ -z $1 ]] || valid_image "$1"; }
 valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (($1 <= 65535)); }
 valid_https_port() { valid_port "$1" && [[ $1 != "$http_port" ]]; }
+valid_endpoint() { [[ $1 =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._/-]*)?$ ]]; }
+valid_bucket() { [[ $1 =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]; }
+valid_region() { [[ $1 =~ ^[a-z0-9-]{1,32}$ ]]; }
+# Stored unquoted in .env, so no spaces, quotes or "$".
+valid_key_text() { [[ $1 =~ ^[A-Za-z0-9/+=_.-]{8,}$ ]]; }
+valid_clock() { [[ $1 =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; }
 
 valid_ip() {
   local part
@@ -857,6 +864,170 @@ action_restart() {
   start_services "$directory"
 }
 
+# ---------------------------------------------------------------- offsite backup
+
+# The copy runs in its own container (offsite.yml, enabled through COMPOSE_FILE in .env) and reads the local backups
+# and the uploaded files, encrypts them with OFFSITE_PASSWORD and writes them to another S3 bucket.
+render_offsite_compose() {
+  cat <<'END'
+services:
+  offsite:
+    image: ${RCLONE_IMAGE}
+    restart: unless-stopped
+    security_opt: ['no-new-privileges:true']
+    entrypoint: ['sh', '/usr/local/bin/rayno-offsite.sh']
+    environment:
+      RCLONE_CONFIG_REMOTE_TYPE: s3
+      RCLONE_CONFIG_REMOTE_PROVIDER: Other
+      RCLONE_CONFIG_REMOTE_ENDPOINT: ${OFFSITE_ENDPOINT}
+      RCLONE_CONFIG_REMOTE_REGION: ${OFFSITE_REGION}
+      RCLONE_CONFIG_REMOTE_ACCESS_KEY_ID: ${OFFSITE_ACCESS_KEY}
+      RCLONE_CONFIG_REMOTE_SECRET_ACCESS_KEY: ${OFFSITE_SECRET_KEY}
+      RCLONE_CONFIG_VAULT_TYPE: crypt
+      RCLONE_CONFIG_VAULT_REMOTE: remote:${OFFSITE_PATH}
+      RCLONE_CONFIG_VAULT_PASSWORD: ${OFFSITE_PASSWORD}
+      RCLONE_CONFIG_MINIO_TYPE: s3
+      RCLONE_CONFIG_MINIO_PROVIDER: Minio
+      RCLONE_CONFIG_MINIO_ENDPOINT: http://minio:9000
+      RCLONE_CONFIG_MINIO_REGION: us-east-1
+      RCLONE_CONFIG_MINIO_ACCESS_KEY_ID: ${S3_ACCESS_KEY}
+      RCLONE_CONFIG_MINIO_SECRET_ACCESS_KEY: ${S3_SECRET_KEY}
+      RAYNO_MEDIA_BUCKET: ${OFFSITE_MEDIA_BUCKET}
+      OFFSITE_HOUR_UTC: ${OFFSITE_HOUR_UTC}
+      OFFSITE_MINUTE_UTC: ${OFFSITE_MINUTE_UTC}
+      OFFSITE_KEEP_DAYS: ${OFFSITE_KEEP_DAYS}
+    volumes:
+      - ./offsite.sh:/usr/local/bin/rayno-offsite.sh:ro
+      - ./backups:/backups:ro
+      - ./.env:/config/.env:ro
+      - ./api.env:/config/api.env:ro
+    depends_on:
+      - minio
+END
+}
+
+render_offsite_script() {
+  cat <<'END'
+#!/bin/sh
+# Copies the backups, the two settings files and the uploaded files to the offsite bucket, encrypted.
+# Runs every day at OFFSITE_HOUR_UTC:OFFSITE_MINUTE_UTC. Run one now:
+#   docker compose ... run --rm --entrypoint sh offsite /usr/local/bin/rayno-offsite.sh now
+set -eu
+
+copy_all() {
+  rclone copy /backups vault:backups --log-level NOTICE
+  rclone copy /config vault:config --log-level NOTICE
+  # Uploaded files are copied, never removed here: a file deleted on the server stays in the bucket.
+  rclone copy "minio:$RAYNO_MEDIA_BUCKET" vault:media --log-level NOTICE
+  # Copies of the backups older than the limit go; the limit is longer than the local one.
+  rclone delete vault:backups --min-age "${OFFSITE_KEEP_DAYS}d" --log-level NOTICE
+  echo "Offsite finished: $(date -u +%Y%m%dT%H%M%SZ)"
+}
+
+case "${OFFSITE_HOUR_UTC:-}" in
+  [0-9] | 1[0-9] | 2[0-3]) ;;
+  *) echo "OFFSITE_HOUR_UTC must be 0-23" >&2; exit 1 ;;
+esac
+case "${OFFSITE_MINUTE_UTC:-}" in
+  [0-9] | [1-5][0-9]) ;;
+  *) echo "OFFSITE_MINUTE_UTC must be 0-59" >&2; exit 1 ;;
+esac
+
+if [ "${1:-}" = now ]; then
+  copy_all
+  exit
+fi
+
+while :; do
+  now=$(date -u +%s)
+  next=$((now / 86400 * 86400 + OFFSITE_HOUR_UTC * 3600 + OFFSITE_MINUTE_UTC * 60))
+  [ "$next" -gt "$now" ] || next=$((next + 86400))
+  sleep $((next - now))
+  copy_all || echo "OFFSITE FAILED: $(date -u +%Y%m%dT%H%M%SZ)" >&2
+done
+END
+}
+
+# Writes the offsite settings into .env and the two files next to it, keeping everything else.
+write_offsite_settings() {
+  local directory=$1 media=$2 hour=$3 minute=$4 passphrase=$5 obscured
+  obscured=$(docker run --rm "$RCLONE_IMAGE" obscure "$passphrase") || die 'could not prepare the passphrase'
+  render_offsite_compose >"$directory/offsite.yml" &&
+    render_offsite_script >"$directory/offsite.sh" &&
+    chmod 644 "$directory/offsite.yml" "$directory/offsite.sh" || die "cannot write to $directory"
+  {
+    grep -vE '^(RCLONE_IMAGE|OFFSITE_|COMPOSE_FILE)=' "$directory/.env"
+    echo "RCLONE_IMAGE=$RCLONE_IMAGE"
+    echo "OFFSITE_ENDPOINT=$endpoint"
+    echo "OFFSITE_REGION=$region"
+    echo "OFFSITE_ACCESS_KEY=$access"
+    echo "OFFSITE_SECRET_KEY=$secret"
+    echo "OFFSITE_PATH=$bucket/rayno-$brand_name"
+    echo "OFFSITE_PASSWORD=$obscured"
+    echo "OFFSITE_MEDIA_BUCKET=$media"
+    echo "OFFSITE_HOUR_UTC=$hour"
+    echo "OFFSITE_MINUTE_UTC=$minute"
+    echo 'OFFSITE_KEEP_DAYS=30'
+    echo 'COMPOSE_FILE=compose.yml:offsite.yml'
+  } >"$directory/.env.new" && cat "$directory/.env.new" >"$directory/.env" && rm -f "$directory/.env.new" ||
+    die "cannot write the settings to $directory/.env"
+}
+
+setup_offsite() {
+  local directory=$1 endpoint bucket region access secret clock utc hour minute passphrase media brand_name
+  umask 077
+  echo 'Any S3 service works: Cloudflare R2, Backblaze B2, AWS, Wasabi, and others. Use a bucket only this server writes to.'
+  ask endpoint 'Endpoint (https://...)' '' valid_endpoint 'a full address such as https://<account>.r2.cloudflarestorage.com'
+  ask bucket 'Bucket name' '' valid_bucket 'lowercase letters, digits, "-" and "."; 3 to 63 characters'
+  ask region 'Region (auto when the provider has none)' 'auto' valid_region 'letters, digits and "-"'
+  ask access 'Access key ID' '' valid_key_text 'at least 8 letters, digits or + / = _ - characters'
+  read -r -s -p 'Secret access key (hidden): ' secret || die 'input closed'
+  echo
+  valid_key_text "$secret" || die 'the secret key has characters this menu cannot store; create a new key'
+  ask clock 'Copy every day at (HH:MM, server time)' '00:30' valid_clock 'HH:MM, such as 00:30'
+  utc=$(date -u -d "today $clock" +%H:%M)
+  hour=$((10#${utc%:*}))
+  minute=$((10#${utc#*:}))
+  media=$(env_value "$directory/api.env" RAYNO_S3_BUCKET)
+  brand_name=$(basename "$directory")
+  passphrase=$(openssl rand -hex 24)
+  echo
+  echo "Encryption passphrase: $passphrase"
+  echo 'Save it now in a password manager. Without it the copies in the bucket cannot be read.'
+  echo 'It is also kept in .env on this server, so the nightly copy can use it.'
+  read -r -p 'Press Enter once it is saved ' _ || die 'input closed'
+  docker pull "$RCLONE_IMAGE" >/dev/null || die "could not download $RCLONE_IMAGE"
+  write_offsite_settings "$directory" "$media" "$hour" "$minute" "$passphrase"
+  dc "$directory" up -d offsite || die 'the offsite copy did not start; open Logs in the menu'
+  echo "Set up: a copy every day at $clock server time ($utc UTC) to $bucket."
+  if confirm 'Copy now, as a first test?' y; then
+    dc "$directory" run --rm --no-deps --entrypoint sh offsite /usr/local/bin/rayno-offsite.sh now ||
+      die 'the first copy failed; open Logs and choose offsite'
+  fi
+}
+
+action_offsite() {
+  local directory choice
+  require_tools
+  pick_installation
+  choose choice 'Offsite backup: what do you want to do?' 'Set up or change' 'Run now' 'Turn off'
+  case $choice in
+    'Run now')
+      [[ -f $directory/offsite.yml ]] || die 'the offsite backup is not set up; choose Set up first'
+      dc "$directory" run --rm --no-deps --entrypoint sh offsite /usr/local/bin/rayno-offsite.sh now ||
+        die 'the copy failed; open Logs and choose offsite'
+      ;;
+    'Turn off')
+      [[ -f $directory/offsite.yml ]] || die 'the offsite backup is not set up'
+      confirm 'Stop the nightly copy? The copies already in the bucket stay there.' n || die 'cancelled'
+      dc "$directory" rm -sf offsite || die 'could not stop the offsite copy'
+      sed -i '/^COMPOSE_FILE=/d' "$directory/.env" || die 'could not change .env'
+      echo 'Off. The settings stay in .env; Set up turns it on again.'
+      ;;
+    *) setup_offsite "$directory" ;;
+  esac
+}
+
 # Puts back a backup: the database and the keys. Uploaded files are not in a backup and are not touched.
 action_restore() {
   local directory file stamp version current safety
@@ -929,6 +1100,7 @@ menu() {
   8) Custom install also choose version, currency, ports, frontend
   9) Add frontend   serve your own site on the domain
   10) Restore       put back a backup of the database and keys
+  11) Offsite backup  copy backups and uploads to another S3 bucket, encrypted
   0) Exit
 
 END
@@ -944,6 +1116,7 @@ END
       8) run_action action_install custom ;;
       9) run_action action_add_frontend ;;
       10) run_action action_restore ;;
+      11) run_action action_offsite ;;
       0 | q) exit 0 ;;
       *) echo 'Enter a number from the list.' ;;
     esac

@@ -22,6 +22,7 @@ function server(t) {
 echo "$*" >>"$FAKE_LOG"
 case "$*" in
   'compose version --short') echo "\${FAKE_COMPOSE:-2.29.1}" ;;
+  *" obscure "*) echo OBSCURED ;;
   *"\${FAKE_FAIL:-no such call}"*) exit 1 ;;
   'image inspect '*) echo "\${FAKE_PORT:-}" ;;
 esac
@@ -367,6 +368,29 @@ test('restore says so when there is no backup, and changes nothing', (t) => {
   host.type(install());
   assert.match(host.type(['10', '', '0']), /there is no backup yet/);
   assert.ok(!host.calls().some((call) => /stop|DROP/.test(call)));
+});
+
+test('the offsite copy is set up from the menu, encrypted, and can be turned off', (t) => {
+  const host = server(t);
+  host.type(install());
+  host.type(['11', '1', 'https://s3.example.com', 'rayno-backups', '', 'AKIA1234', 'sec/ret+key=1', '00:30', '', 'n', '', '0']);
+  const env = parseEnv(host.file('acme/.env'));
+  assert.equal(env.COMPOSE_FILE, 'compose.yml:offsite.yml');
+  assert.equal(env.OFFSITE_ENDPOINT, 'https://s3.example.com');
+  assert.equal(env.OFFSITE_REGION, 'auto');
+  assert.equal(env.OFFSITE_PATH, 'rayno-backups/rayno-acme');
+  assert.equal(env.OFFSITE_PASSWORD, 'OBSCURED');
+  assert.equal(env.OFFSITE_SECRET_KEY, 'sec/ret+key=1');
+  assert.equal(env.OFFSITE_MEDIA_BUCKET, 'acme');
+  assert.match(env.OFFSITE_HOUR_UTC, /^\d+$/);
+  assert.match(host.file('acme/offsite.yml'), /image: \$\{RCLONE_IMAGE\}/);
+  assert.ok(!host.file('acme/offsite.yml').includes('sec/ret'));
+  assert.match(host.file('acme/offsite.sh'), /rclone copy \/backups vault:backups/);
+  assert.equal(parseEnv(host.file('acme/.env')).RAYNO_VERSION, '0.1.0');
+
+  host.type(['11', '3', 'y', '', '0']);
+  assert.ok(!host.file('acme/.env').includes('COMPOSE_FILE='));
+  assert.ok(host.calls().includes('compose rm -sf offsite'));
 });
 
 test('refuses an old Docker Compose', (t) => {

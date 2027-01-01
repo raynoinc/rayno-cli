@@ -70,6 +70,12 @@ The current state is backed up first, and its file is named when the restore end
 Uploaded files (MinIO) are not in a backup and are not touched. Each backup records its version in a `.version` file next to
 the dump; backups from before that have none, and the menu asks for the version.
 
+**Offsite backup** (11) copies the local backups, `.env`, `api.env` and the uploaded files every day to another S3 bucket
+(Cloudflare R2, Backblaze B2, AWS and others). Everything is encrypted before it leaves the server with a passphrase that the
+menu creates and shows once: save it in a password manager, because the copies cannot be read without it. Uploaded files are
+copied but never removed from the bucket when they are deleted on the server. The copy runs in its own container, `offsite`,
+enabled through `COMPOSE_FILE` in `.env`; Run now and Turn off are in the same menu item.
+
 ## Development
 
 ```bash

@@ -4,7 +4,7 @@ A menu that installs and runs Rayno on a Linux server. One Bash file; nothing to
 
 ```
 1) Install        new installation: brand, domain, edition
-2) Upgrade        move to another version (backs up first)
+2) Upgrade        Rayno or the storefront, to the newest version
 3) Status         version, addresses, services, last backup
 4) Logs           follow the logs of a service
 5) Backup         back up the database and keys now
@@ -32,6 +32,9 @@ obtains TLS certificates).
 
 From then on `sudo rayno` opens the menu. It loads the newest version from this repository every time, so there is nothing to
 update; when GitHub does not answer it uses the last one it got. It finds the installations in `/opt` itself.
+
+**Upgrade** asks what to upgrade when there is a storefront, and takes the newest version on Enter. Rayno is backed up first;
+a storefront that does not start goes back to the version it had.
 
 **Install** takes the newest release, currency IRT, ports 80 and 443 and no storefront; **Custom install** asks for each.
 The currency cannot be changed after the first start. Other ports only work when a proxy in front forwards the internet's 80

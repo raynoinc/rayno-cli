@@ -34,6 +34,8 @@ read -r header
 case "$header $*" in
   "Authorization: Basic b3A6dG9rZW4= "*"/token?"*"rayno-shop-api:pull"*) echo '{"token":"abc"}' ;;
   "Authorization: Bearer abc "*"/v2/raynoinc/rayno-shop-api/tags/list"*) echo '{"tags":["1.9.0","1.10.0","1.11.0-rc.1","latest"]}' ;;
+  "Authorization: Basic b3A6dG9rZW4= "*"/token?"*":x/shop.site:pull"*) echo '{"token":"shop"}' ;;
+  "Authorization: Bearer shop "*"/v2/x/shop.site/tags/list"*) echo '{"tags":["latest","sha-1","v1.9.0","v1.10.0"]}' ;;
   *) exit 22 ;;
 esac
 `,
@@ -174,6 +176,35 @@ test('upgrade takes the newest version on Enter, and does nothing when already t
   const earlier = host.calls().length;
   assert.match(host.type(['2', '', '', '0']), /Already on 1\.10\.0; nothing to do/);
   assert.ok(!host.calls().slice(earlier).some((call) => /pull|backup|up -d/.test(call)));
+});
+
+const shop = { storefront: 'ghcr.io/x/shop.site:v1.0.0' };
+
+test('upgrade of the storefront takes its newest version and leaves Rayno alone', (t) => {
+  const host = server(t);
+  host.type(install(shop));
+  const env = host.file('acme/.env');
+  const compose = host.file('acme/compose.yml');
+  const earlier = host.calls().length;
+  assert.match(host.type(['2', '2', '', '', '0']), /Storefront was v1\.0\.0, now v1\.10\.0/);
+  assert.equal(host.file('acme/.env'), env);
+  assert.equal(host.file('acme/compose.yml'), compose.replace('shop.site:v1.0.0', 'shop.site:v1.10.0'));
+  assert.deepEqual(host.calls().slice(earlier).filter((call) => !/version|info/.test(call)), [
+    'pull ghcr.io/x/shop.site:v1.10.0', 'compose up -d --no-deps --wait --wait-timeout 120 storefront',
+  ]);
+  assert.match(host.type(['2', '2', '1.9.0', '', '0']), /now v1\.9\.0/);
+  assert.match(host.type(['2', '1', '', '', '', '0']), /Was 0\.1\.0, now 1\.10\.0/);
+});
+
+test('a storefront that does not start goes back to the running version', (t) => {
+  const host = server(t);
+  host.type(install(shop));
+  const compose = host.file('acme/compose.yml');
+  assert.match(host.type(['2', '2', '', '', '0'], { FAKE_FAIL: '--wait-timeout 120' }), /not upgraded; it is on v1\.0\.0/);
+  assert.equal(host.file('acme/compose.yml'), compose);
+  assert.equal(host.calls().at(-1), 'compose up -d --no-deps storefront');
+  assert.match(host.type(['2', '2', '', 'n', '', '0'], { FAKE_FAIL: 'pull ghcr.io' }), /nothing was changed/);
+  assert.equal(host.file('acme/compose.yml'), compose);
 });
 
 test('a failed backup stops the upgrade and returns to the menu', (t) => {

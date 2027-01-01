@@ -23,6 +23,7 @@ die() {
 valid_brand() { [[ $1 =~ ^[a-z][a-z0-9-]{1,30}$ ]]; }
 valid_domain() { ((${#1} >= 4 && ${#1} <= 253)) && [[ $1 =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$ ]]; }
 valid_version() { [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; }
+valid_tag() { [[ $1 =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; }
 valid_image() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]]; }
 valid_optional_image() { [[ -z $1 ]] || valid_image "$1"; }
 valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (($1 <= 65535)); }
@@ -47,12 +48,12 @@ valid_addresses() {
 
 # ask VARIABLE LABEL DEFAULT VALIDATOR HINT: repeats the question until the answer is valid.
 ask() {
-  local reply
+  local _reply
   while :; do
-    read -r -p "$2${3:+ [$3]}: " reply || die 'input closed'
-    reply=${reply:-$3}
-    if "$4" "$reply"; then
-      printf -v "$1" '%s' "$reply"
+    read -r -p "$2${3:+ [$3]}: " _reply || die 'input closed'
+    _reply=${_reply:-$3}
+    if "$4" "$_reply"; then
+      printf -v "$1" '%s' "$_reply"
       return 0
     fi
     echo "  Not valid: $5" >&2
@@ -60,16 +61,17 @@ ask() {
 }
 
 # choose VARIABLE TITLE OPTION...: a numbered list; stores the chosen option.
+# Names here start with "_": a local named like the caller's VARIABLE would swallow the answer.
 choose() {
-  local target=$1 title=$2 number index
+  local _var=$1 _title=$2 _number _index
   shift 2
-  echo "$title"
-  for ((index = 1; index <= $#; index++)); do echo "  $index) ${!index}"; done
+  echo "$_title"
+  for ((_index = 1; _index <= $#; _index++)); do echo "  $_index) ${!_index}"; done
   while :; do
-    read -r -p 'Number [1]: ' number || die 'input closed'
-    number=${number:-1}
-    if [[ $number =~ ^[1-9][0-9]?$ ]] && ((number <= $#)); then
-      printf -v "$target" '%s' "${!number}"
+    read -r -p 'Number [1]: ' _number || die 'input closed'
+    _number=${_number:-1}
+    if [[ $_number =~ ^[1-9][0-9]?$ ]] && ((_number <= $#)); then
+      printf -v "$_var" '%s' "${!_number}"
       return 0
     fi
     echo "  Enter a number from 1 to $#" >&2
@@ -148,9 +150,10 @@ ensure_login() {
   docker login "$host" || die 'the login failed; check the token'
 }
 
-# Prints the newest released version of `profile`, read with the login Docker already has. Fails when it cannot tell.
-latest_version() {
-  local host=${registry%%/*} image=${registry#*/}/rayno-$profile-api auth token
+# latest_tag IMAGE: prints its newest release tag (1.2.3 or v1.2.3), read with the login Docker already has.
+# Fails when it cannot tell.
+latest_tag() {
+  local host=${1%%/*} image=${1#*/} auth token
   command -v curl >/dev/null || return 1
   auth=$(registry_auth "$host")
   [[ -n $auth ]] || return 1
@@ -159,8 +162,14 @@ latest_version() {
     <<<"Authorization: Basic $auth" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
   [[ -n $token ]] || return 1
   curl -fsS -m 20 -H @- "https://$host/v2/$image/tags/list?n=1000" <<<"Authorization: Bearer $token" |
-    grep -oE '"[0-9]+\.[0-9]+\.[0-9]+"' | tr -d '"' | sort -V | tail -n 1 | grep .
+    grep -oE '"v?[0-9]+\.[0-9]+\.[0-9]+"' | tr -d '"' |
+    sed -E 's/^(v?)(.*)/\2 \1/' | sort -V | tail -n 1 | sed -E 's/^(.*) (v?)$/\2\1/' | grep .
 }
+
+latest_version() { latest_tag "$registry/rayno-$profile-api"; }
+
+storefront_image() { sed -n '/^  storefront:/,/^  [a-z]/ s/^    image: *//p' "$1/compose.yml"; }
+set_storefront_image() { sed -i "/^  storefront:/,/^  [a-z]/ s#^    image: .*#    image: $2#" "$1/compose.yml"; }
 
 port_busy() { command -v ss >/dev/null && [[ -n $(ss -Hltn "sport = :$1" 2>/dev/null) ]]; }
 
@@ -626,9 +635,43 @@ action_install() {
 }
 
 action_upgrade() {
-  local directory version current latest registry profile
+  local directory target=Rayno
   require_tools
   pick_installation
+  if [[ -n $(storefront_image "$directory") ]]; then choose target 'What do you want to upgrade?' Rayno Storefront; fi
+  if [[ $target == Storefront ]]; then upgrade_storefront; else upgrade_rayno; fi
+}
+
+upgrade_storefront() {
+  local old image tag latest new
+  old=$(storefront_image "$directory")
+  [[ $old =~ ^([A-Za-z0-9._/:-]*[A-Za-z0-9]):([A-Za-z0-9_][A-Za-z0-9_.-]*)$ && ${BASH_REMATCH[2]} != */* ]] ||
+    die "the storefront image \"$old\" has no plain tag; change it in $directory/compose.yml"
+  image=${BASH_REMATCH[1]} tag=${BASH_REMATCH[2]}
+  latest=$(latest_tag "$image" 2>/dev/null) || latest=''
+  echo "Storefront: $image"
+  echo "Current version: $tag. Newest version: ${latest:-unknown}."
+  ask new 'Upgrade to' "$latest" valid_tag 'an image tag such as 1.2.0'
+  # Some images are tagged v1.2.0; typing 1.2.0 is enough.
+  if [[ $latest == v* && $new == [0-9]* ]]; then new=v$new; fi
+  if [[ $new == "$tag" ]]; then
+    echo "Already on $tag; nothing to do."
+    return 0
+  fi
+  with_login "$image" docker pull "$image:$new" || die "could not download $new; nothing was changed"
+  set_storefront_image "$directory" "$image:$new" || die 'could not change the version'
+  # A storefront has no database of its own, so going back is safe.
+  if ! dc "$directory" up -d --no-deps --wait --wait-timeout 120 storefront; then
+    echo "$new did not start; going back to $tag." >&2
+    set_storefront_image "$directory" "$old"
+    dc "$directory" up -d --no-deps storefront
+    die "the storefront was not upgraded; it is on $tag"
+  fi
+  echo "Storefront was $tag, now $new."
+}
+
+upgrade_rayno() {
+  local version current latest registry profile
   current=$(env_value "$directory/.env" RAYNO_VERSION)
   registry=$(env_value "$directory/.env" RAYNO_REGISTRY)
   profile=$(env_value "$directory/.env" RAYNO_PROFILE)
@@ -660,6 +703,7 @@ action_status() {
   domain=$(sed -n 's#^RAYNO_API_PUBLIC_BASE_URL=https://api\.##p' "$directory/api.env")
   if grep -q '^  storefront:' "$directory/compose.yml"; then storefront=yes; fi
   echo "Version: $(env_value "$directory/.env" RAYNO_VERSION) ($(env_value "$directory/.env" RAYNO_PROFILE))"
+  if [[ -n $storefront ]]; then echo "Storefront: $(storefront_image "$directory")"; fi
   if [[ -f $directory/backups/last-success ]]; then stamp=$(<"$directory/backups/last-success"); fi
   echo "Last backup: $([[ -n $stamp ]] && date -d "@$stamp" '+%Y-%m-%d %H:%M' || echo none)"
   echo 'Addresses:'
@@ -727,7 +771,7 @@ menu() {
   Rayno - what do you want to do?
 
   1) Install        new installation: brand, domain, edition
-  2) Upgrade        move to another version (backs up first)
+  2) Upgrade        Rayno or the storefront, to the newest version
   3) Status         version, addresses, services, last backup
   4) Logs           follow the logs of a service
   5) Backup         back up the database and keys now

@@ -3,9 +3,7 @@
 #
 #   sudo rayno                 opens the menu
 #
-# Comes from Rayno's private registry. On a new server, with a token that may read packages:
-#   sudo docker login ghcr.io
-#   sudo docker run --rm --pull always -v /usr/local/bin:/out ghcr.io/raynoinc/rayno-cli
+# Servers run it through `launcher`, which loads this file from the main branch each time: a push here is live at once.
 # Needs Linux, bash 4+, Docker Compose v2.20+ and openssl.
 
 set -uo pipefail
@@ -13,7 +11,6 @@ set -uo pipefail
 INSTALL_ROOT=${RAYNO_INSTALL_ROOT:-/opt}
 REGISTRY_DEFAULT=ghcr.io/raynoinc
 COMPOSE_MIN=2.20.0
-MENU_IMAGE=${RAYNO_MENU_IMAGE:-$REGISTRY_DEFAULT/rayno-cli:latest}
 
 # ---------------------------------------------------------------- input
 
@@ -137,12 +134,25 @@ pick_installation() {
 
 env_value() { sed -n "s/^$2=//p" "$1"; }
 
+# The login Docker keeps for a registry; empty when there is none.
+registry_auth() {
+  tr -d ' \t\r\n' 2>/dev/null <"${DOCKER_CONFIG:-$HOME/.docker}/config.json" |
+    sed -n "s/.*\"$1\":{\"auth\":\"\([^\"]*\)\".*/\1/p"
+}
+
+ensure_login() {
+  local host=${registry%%/*}
+  [[ -z $(registry_auth "$host") ]] || return 0
+  echo
+  echo "Log in to $host to download Rayno. Username: your GitHub name. Password: your Rayno access token."
+  docker login "$host" || die 'the login failed; check the token'
+}
+
 # Prints the newest released version of `profile`, read with the login Docker already has. Fails when it cannot tell.
 latest_version() {
   local host=${registry%%/*} image=${registry#*/}/rayno-$profile-api auth token
   command -v curl >/dev/null || return 1
-  auth=$(tr -d ' \t\r\n' 2>/dev/null <"${DOCKER_CONFIG:-$HOME/.docker}/config.json" |
-    sed -n "s/.*\"$host\":{\"auth\":\"\([^\"]*\)\".*/\1/p")
+  auth=$(registry_auth "$host")
   [[ -n $auth ]] || return 1
   # Headers go through stdin, so the token never shows in the process list.
   token=$(curl -fsS -m 20 -H @- "https://$host/token?service=$host&scope=repository:$image:pull" \
@@ -579,6 +589,7 @@ action_install() {
   choose profile 'Edition' full shop content
 
   if [[ -n $custom ]]; then ask registry 'Image registry' "$registry" valid_image 'a registry prefix such as ghcr.io/raynoinc'; fi
+  ensure_login
   latest=$(latest_version 2>/dev/null) || latest=''
   version=$latest
   if [[ -n $custom || -z $version ]]; then ask version 'Image version (x.y.z)' "$latest" valid_version 'x.y.z, without a leading v'; fi
@@ -689,11 +700,6 @@ action_stop() {
   dc "$directory" stop || die 'could not stop the services'
 }
 
-action_update_menu() {
-  require_tools
-  with_login "$MENU_IMAGE" docker run --rm --pull always -v /usr/local/bin:/out "$MENU_IMAGE" || die 'the menu was not updated'
-}
-
 # ---------------------------------------------------------------- menu
 
 run_action() {
@@ -719,8 +725,7 @@ menu() {
   5) Backup         back up the database and keys now
   6) Restart        restart or start the services
   7) Stop           take the site offline
-  8) Update menu    get the newest version of this menu
-  9) Custom install also choose version, currency, ports, storefront
+  8) Custom install also choose version, currency, ports, storefront
   0) Exit
 
 END
@@ -733,8 +738,7 @@ END
       5) run_action action_backup ;;
       6) run_action action_restart ;;
       7) run_action action_stop ;;
-      8) if (action_update_menu); then exec /usr/local/bin/rayno; fi ;;
-      9) run_action action_install custom ;;
+      8) run_action action_install custom ;;
       0 | q) exit 0 ;;
       *) echo 'Enter a number from the list.' ;;
     esac

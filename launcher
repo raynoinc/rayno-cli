@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Installed as /usr/local/bin/rayno. Every run fetches the newest menu from the repository and opens it, so a server
+# never needs an update. Keep this file small: it is the only part that stays on servers as it was installed.
+set -uo pipefail
+
+state=${RAYNO_STATE:-/var/lib/rayno}
+menu=$state/menu
+new=$menu.$$
+
+mkdir -p "$state" 2>/dev/null && [[ -w $state ]] || { echo 'Error: run it as root: sudo rayno' >&2; exit 1; }
+trap 'rm -f "$new"' EXIT
+
+fetch() {
+  curl -fsSL --connect-timeout 5 -m 20 "$@" -o "$new" 2>/dev/null &&
+    grep -q '^# rayno: menu' "$new" && bash -n "$new" 2>/dev/null
+}
+
+# The second address is for networks that block the first.
+if fetch https://raw.githubusercontent.com/raynoinc/rayno-cli/main/rayno ||
+  fetch -H 'Accept: application/vnd.github.raw' https://api.github.com/repos/raynoinc/rayno-cli/contents/rayno; then
+  mv -f "$new" "$menu"
+elif [[ -f $menu ]]; then
+  echo "GitHub did not answer; using the menu of $(date -r "$menu" '+%Y-%m-%d')." >&2
+else
+  echo 'Error: could not download the menu from GitHub. Check the connection and that curl is installed.' >&2
+  exit 1
+fi
+rm -f "$new"
+exec bash "$menu" "$@"

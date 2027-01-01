@@ -72,12 +72,13 @@ esac
 
 // Custom install, brand, domain, edition 2 = shop, registry, version, address, ports, currency 2 = IRR, storefront.
 const install = ({ brand = 'acme', address = '', storefront = '' } = {}) =>
-  ['9', brand, 'example.com', '2', '', '0.1.0', address, '', '8443', '2', storefront, '', '0'];
+  ['8', brand, 'example.com', '2', '', '0.1.0', address, '', '8443', '2', storefront, '', '0'];
 
 test('a normal install asks for brand, domain and edition only', (t) => {
   const host = server(t);
   const output = host.type(['1', 'acme', 'example.com', '2', '', '0']);
   assert.match(output, /Started\. Finish setup/);
+  assert.ok(!host.calls().includes('login ghcr.io'));
   const env = parseEnv(host.file('acme/.env'));
   // The newest release: not 1.9.0, and not the release candidate.
   assert.equal(env.RAYNO_VERSION, '1.10.0');
@@ -91,6 +92,7 @@ test('a normal install asks for what it cannot work out', (t) => {
   host.type(['1', 'acme', 'example.com', '2', '1.2.3', '8080', '8443', '', '0'], { DOCKER_CONFIG: '/nowhere', FAKE_BUSY: '443' });
   const env = parseEnv(host.file('acme/.env'));
   assert.deepEqual([env.RAYNO_VERSION, env.HTTP_PORT, env.HTTPS_PORT], ['1.2.3', '8080', '8443']);
+  assert.ok(host.calls().includes('login ghcr.io'));
 });
 
 test('writes the complete files of an installation', (t) => {

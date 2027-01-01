@@ -167,6 +167,15 @@ test('upgrade backs up first and changes only the version', (t) => {
   ]);
 });
 
+test('upgrade takes the newest version on Enter, and does nothing when already there', (t) => {
+  const host = server(t);
+  host.type(install());
+  assert.match(host.type(['2', '', '', '', '0']), /Was 0\.1\.0, now 1\.10\.0/);
+  const earlier = host.calls().length;
+  assert.match(host.type(['2', '', '', '0']), /Already on 1\.10\.0; nothing to do/);
+  assert.ok(!host.calls().slice(earlier).some((call) => /pull|backup|up -d/.test(call)));
+});
+
 test('a failed backup stops the upgrade and returns to the menu', (t) => {
   const host = server(t);
   host.type(install());

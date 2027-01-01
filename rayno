@@ -626,12 +626,20 @@ action_install() {
 }
 
 action_upgrade() {
-  local directory version current
+  local directory version current latest registry profile
   require_tools
   pick_installation
   current=$(env_value "$directory/.env" RAYNO_VERSION)
-  ask version "New version (now $current)" '' valid_version 'x.y.z, without a leading v'
-  [[ $version != "$current" ]] || die "already on $current"
+  registry=$(env_value "$directory/.env" RAYNO_REGISTRY)
+  profile=$(env_value "$directory/.env" RAYNO_PROFILE)
+  ensure_login
+  latest=$(latest_version 2>/dev/null) || latest=''
+  echo "Current version: $current. Newest version: ${latest:-unknown}."
+  ask version 'Upgrade to' "$latest" valid_version 'x.y.z, without a leading v'
+  if [[ $version == "$current" ]]; then
+    echo "Already on $current; nothing to do."
+    return 0
+  fi
   # A version set in the environment wins over .env: nothing changes until the images are here.
   RAYNO_VERSION=$version pull_images "$directory" || die "could not download $version; nothing was changed"
   # Migrations only go forward, so this backup is the way back to the running version.

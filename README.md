@@ -76,6 +76,10 @@ menu creates and shows once: save it in a password manager, because the copies c
 copied but never removed from the bucket when they are deleted on the server. The copy runs in its own container, `offsite`,
 enabled through `COMPOSE_FILE` in `.env`; Run now and Turn off are in the same menu item.
 
+**Restore offsite** (12) is for a new server. It asks for the bucket and the passphrase, lists the installations in the bucket,
+brings back the settings, writes the compose files again, lists the ten newest copies (the newest is the default), restores the
+chosen one and copies the uploaded files back. The frontend image is not in the copy, so it is asked again.
+
 ## Development
 
 ```bash

@@ -973,9 +973,8 @@ write_offsite_settings() {
     die "cannot write the settings to $directory/.env"
 }
 
-setup_offsite() {
-  local directory=$1 endpoint bucket region access secret clock utc hour minute passphrase media brand_name
-  umask 077
+# Asks for the S3 bucket; sets endpoint, bucket, region, access and secret.
+ask_s3() {
   echo 'Any S3 service works: Cloudflare R2, Backblaze B2, AWS, Wasabi, and others. Use a bucket only this server writes to.'
   ask endpoint 'Endpoint (https://...)' '' valid_endpoint 'a full address such as https://<account>.r2.cloudflarestorage.com'
   ask bucket 'Bucket name' '' valid_bucket 'lowercase letters, digits, "-" and "."; 3 to 63 characters'
@@ -984,6 +983,30 @@ setup_offsite() {
   read -r -s -p 'Secret access key (hidden): ' secret || die 'input closed'
   echo
   valid_key_text "$secret" || die 'the secret key has characters this menu cannot store; create a new key'
+}
+
+# Sets what the copy tool needs to read the bucket; `obscured` is the passphrase as the copy tool stores it.
+export_offsite_remote() {
+  export RCLONE_CONFIG_REMOTE_TYPE=s3 RCLONE_CONFIG_REMOTE_PROVIDER=Other RCLONE_CONFIG_REMOTE_ENDPOINT="$endpoint" \
+    RCLONE_CONFIG_REMOTE_REGION="$region" RCLONE_CONFIG_REMOTE_ACCESS_KEY_ID="$access" \
+    RCLONE_CONFIG_REMOTE_SECRET_ACCESS_KEY="$secret" RCLONE_CONFIG_VAULT_TYPE=crypt RCLONE_CONFIG_VAULT_PASSWORD="$obscured"
+}
+
+# rclone_in MOUNT ARGS...: runs the copy tool with the bucket settings; MOUNT appears as /restore inside.
+rclone_in() {
+  local mount=$1
+  shift
+  docker run --rm \
+    -e RCLONE_CONFIG_REMOTE_TYPE -e RCLONE_CONFIG_REMOTE_PROVIDER -e RCLONE_CONFIG_REMOTE_ENDPOINT \
+    -e RCLONE_CONFIG_REMOTE_REGION -e RCLONE_CONFIG_REMOTE_ACCESS_KEY_ID -e RCLONE_CONFIG_REMOTE_SECRET_ACCESS_KEY \
+    -e RCLONE_CONFIG_VAULT_TYPE -e RCLONE_CONFIG_VAULT_REMOTE -e RCLONE_CONFIG_VAULT_PASSWORD \
+    -v "$mount:/restore" "$RCLONE_IMAGE" "$@"
+}
+
+setup_offsite() {
+  local directory=$1 endpoint bucket region access secret clock utc hour minute passphrase media brand_name
+  umask 077
+  ask_s3
   ask clock 'Copy every day at (HH:MM, server time)' '00:30' valid_clock 'HH:MM, such as 00:30'
   utc=$(date -u -d "today $clock" +%H:%M)
   hour=$((10#${utc%:*}))
@@ -1028,7 +1051,21 @@ action_offsite() {
   esac
 }
 
-# Puts back a backup: the database and the keys. Uploaded files are not in a backup and are not touched.
+# Replaces the database and the keys of an installation with one backup. The caller starts the services again.
+# The database is dropped and created again, so tables made after the backup do not stay behind.
+restore_backup() {
+  local directory=$1 stamp=$2
+  dc "$directory" stop api media-worker admin $(frontend_service "$directory") >/dev/null 2>&1 || true
+  dc "$directory" up -d --wait --wait-timeout 120 postgres || { echo 'the database did not start' >&2; return 1; }
+  dc "$directory" run --rm --no-deps --entrypoint sh backup -c \
+    'set -e; psql "${RAYNO_DATABASE_URL%/rayno}/postgres" -v ON_ERROR_STOP=1 -q -c "DROP DATABASE IF EXISTS rayno" -c "CREATE DATABASE rayno"; pg_restore --no-owner --exit-on-error --dbname="$RAYNO_DATABASE_URL" "$1"' \
+    sh "/backups/database/rayno-$stamp.dump" || { echo 'the database was not restored' >&2; return 1; }
+  dc "$directory" run --rm --no-deps -v "$directory/backups:/backups:ro" --entrypoint sh volume-init -c \
+    'find /data -mindepth 1 -delete && tar -xzf "$1" -C /data && chown -R 1001:1001 /data && chmod 700 /data' \
+    sh "/backups/installation/rayno-$stamp.tar.gz" || { echo 'the keys were not restored' >&2; return 1; }
+}
+
+# Puts back a backup from this server: the database and the keys. Uploaded files are not in a backup and are not touched.
 action_restore() {
   local directory file stamp version current safety
   require_tools
@@ -1049,20 +1086,81 @@ action_restore() {
   RAYNO_VERSION=$version pull_images "$directory" || die "could not download $version; nothing was changed"
   dc "$directory" run --rm backup now || die 'the backup before the restore failed; nothing was changed'
   safety=$(ls -1t "$directory"/backups/database/rayno-*.dump | head -n 1)
-  dc "$directory" stop api media-worker admin $(frontend_service "$directory") || die 'could not stop the services'
-  dc "$directory" up -d --wait --wait-timeout 120 postgres || die 'the database did not start'
   sed -i "s/^RAYNO_VERSION=.*/RAYNO_VERSION=$version/" "$directory/.env" || die 'could not change the version'
-  # The database is dropped and created again, so tables made after the backup do not stay behind.
-  dc "$directory" run --rm --no-deps --entrypoint sh backup -c \
-    'set -e; psql "${RAYNO_DATABASE_URL%/rayno}/postgres" -v ON_ERROR_STOP=1 -q -c "DROP DATABASE IF EXISTS rayno" -c "CREATE DATABASE rayno"; pg_restore --no-owner --exit-on-error --dbname="$RAYNO_DATABASE_URL" "$1"' \
-    sh "/backups/database/rayno-$stamp.dump" ||
-    die "the database was not restored; the state before is in $(basename "$safety")"
-  dc "$directory" run --rm --no-deps -v "$directory/backups:/backups:ro" --entrypoint sh volume-init -c \
-    'find /data -mindepth 1 -delete && tar -xzf "$1" -C /data && chown -R 1001:1001 /data && chmod 700 /data' \
-    sh "/backups/installation/rayno-$stamp.tar.gz" ||
-    die "the keys were not restored; the database is restored, run Restore again with $(basename "$safety") to go back"
+  restore_backup "$directory" "$stamp" || die "the restore did not finish; the state before is in $(basename "$safety")"
   start_services "$directory"
   echo "Restored $stamp (Rayno $version). The state before is in $(basename "$safety")."
+}
+
+# Restores on a new server from the offsite copy: the settings, the backup and the uploaded files come from the bucket.
+# The compose files, the Caddyfile and the backup script are written again from the settings.
+action_restore_offsite() {
+  local endpoint bucket region access secret obscured passphrase brand directory stamp version domain profile registry
+  local addresses frontend='' frontend_port=3000 ssh_client list
+  local stamps
+  umask 077
+  require_tools
+  mkdir -p "$INSTALL_ROOT" || die "cannot create $INSTALL_ROOT"
+  ask_s3
+  read -r -s -p 'Encryption passphrase (hidden): ' passphrase || die 'input closed'
+  echo
+  obscured=$(docker run --rm "$RCLONE_IMAGE" obscure "$passphrase") || die 'could not prepare the passphrase'
+  export_offsite_remote
+  mapfile -t list < <(rclone_in "$INSTALL_ROOT" lsf --dirs-only "remote:$bucket" 2>/dev/null | grep '^rayno-' | sed 's#/$##; s#^rayno-##')
+  ((${#list[@]} > 0)) || die "no Rayno copy in the bucket $bucket, or the endpoint, keys or passphrase are wrong"
+  choose brand 'Which installation?' "${list[@]}"
+  directory=$INSTALL_ROOT/$brand
+  [[ ! -e $directory/.env ]] || die "$directory already holds an installation; use Upgrade"
+  mkdir -p "$directory/backups/database" "$directory/backups/installation" && chmod 700 "$directory" || die "cannot create $directory"
+  export RCLONE_CONFIG_VAULT_REMOTE="remote:$bucket/rayno-$brand"
+
+  rclone_in "$directory" copy vault:config /restore --log-level NOTICE || die 'could not read the settings; check the passphrase'
+  [[ -f $directory/.env && -f $directory/api.env ]] || die 'the copy has no settings files'
+  domain=$(installation_domain)
+  profile=$(env_value "$directory/.env" RAYNO_PROFILE)
+  registry=$(env_value "$directory/.env" RAYNO_REGISTRY)
+  ssh_client=${SSH_CLIENT:-$(who -m 2>/dev/null | sed -n 's/.*(\(.*\))$/\1/p')}
+  ssh_client=${ssh_client%% *}
+  valid_ip "$ssh_client" || ssh_client=''
+  ask addresses 'IP address allowed to run first-time setup, or "any"' "$ssh_client" valid_addresses \
+    'IP addresses separated by commas, or "any"'
+  if [[ $addresses != any ]]; then read -r addresses <<<"$(tr -s ', ' ' ' <<<"$addresses")"; fi
+  echo 'The frontend is not in the copy. Enter its image again if the old server had one.'
+  ask frontend 'Frontend image (empty for none)' '' valid_optional_image 'an image such as ghcr.io/owner/name:1.0.0'
+  if [[ -n $frontend ]]; then ask frontend_port "$PORT_QUESTION" 3000 valid_port 'a whole number from 1 to 65535'; fi
+
+  mapfile -t stamps < <(rclone_in "$directory" lsf vault:backups/database --include 'rayno-*.dump' 2>/dev/null |
+    sort -r | head -n 10 | sed 's/^rayno-//; s/\.dump$//')
+  ((${#stamps[@]} > 0)) || die 'the copy has no database backup'
+  choose stamp 'Which backup? (the newest is the first)' "${stamps[@]}"
+  rclone_in "$directory" copy "vault:backups/database/rayno-$stamp.dump" /restore/backups/database --log-level NOTICE &&
+    rclone_in "$directory" copy "vault:backups/database/rayno-$stamp.version" /restore/backups/database --log-level NOTICE &&
+    rclone_in "$directory" copy "vault:backups/installation/rayno-$stamp.tar.gz" /restore/backups/installation --log-level NOTICE ||
+    die 'could not download the backup'
+  version=$(cat "$directory/backups/database/rayno-$stamp.version" 2>/dev/null) || version=''
+  [[ -n $version ]] || ask version 'Rayno version that made this backup (x.y.z)' '' valid_version 'x.y.z, without a leading v'
+  sed -i "s/^RAYNO_VERSION=.*/RAYNO_VERSION=$version/" "$directory/.env" || die 'could not change the version'
+
+  # The generated files, written from the settings as the installer writes them.
+  render_compose >"$directory/compose.yml" &&
+    render_caddyfile >"$directory/Caddyfile" &&
+    render_backup_script >"$directory/backup.sh" &&
+    chmod 644 "$directory/compose.yml" "$directory/Caddyfile" "$directory/backup.sh" || die "cannot write to $directory"
+  if grep -q '^COMPOSE_FILE=' "$directory/.env"; then
+    render_offsite_compose >"$directory/offsite.yml" && render_offsite_script >"$directory/offsite.sh" &&
+      chmod 644 "$directory/offsite.yml" "$directory/offsite.sh" || die "cannot write the offsite files to $directory"
+  fi
+  RAYNO_VERSION=$version pull_images "$directory" || die "could not download $version; the files are written, choose Restart to try again"
+  restore_backup "$directory" "$stamp" || die 'the restore did not finish; the files are in place, choose Restore to try again'
+  start_services "$directory"
+  if [[ -f $directory/offsite.yml ]]; then
+    dc "$directory" run --rm --no-deps --entrypoint sh offsite -c 'rclone copy vault:media "minio:$RAYNO_MEDIA_BUCKET" --log-level NOTICE' ||
+      echo 'The uploaded files could not be copied back; choose Offsite backup and Run now later, or copy them by hand.' >&2
+  else
+    echo 'No offsite copy is set up in these settings, so the uploaded files were not copied back.' >&2
+  fi
+  echo "Restored $brand from $stamp (Rayno $version). Point these DNS records at this server:"
+  print_addresses
 }
 
 action_stop() {
@@ -1101,6 +1199,7 @@ menu() {
   9) Add frontend   serve your own site on the domain
   10) Restore       put back a backup of the database and keys
   11) Offsite backup  copy backups and uploads to another S3 bucket, encrypted
+  12) Restore offsite  on a new server: bring back an installation from the S3 copy
   0) Exit
 
 END
@@ -1117,6 +1216,7 @@ END
       9) run_action action_add_frontend ;;
       10) run_action action_restore ;;
       11) run_action action_offsite ;;
+      12) run_action action_restore_offsite ;;
       0 | q) exit 0 ;;
       *) echo 'Enter a number from the list.' ;;
     esac

@@ -359,7 +359,7 @@ test('a failed restore names the backup taken before it', (t) => {
   backupOf(host);
   const earlier = host.calls().length;
   const output = host.type(['10', '', 'y', '', '0'], { FAKE_FAIL: 'pg_restore' });
-  assert.match(output, /the database was not restored; the state before is in rayno-\S+\.dump/);
+  assert.match(output, /the database was not restored[\s\S]*the state before is in rayno-\S+\.dump/);
   assert.ok(!host.calls().slice(earlier).includes('compose up -d'));
 });
 

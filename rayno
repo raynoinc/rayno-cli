@@ -3,7 +3,8 @@
 #
 #   sudo rayno                 opens the menu
 #
-# Servers run it through `launcher`, which loads this file from the main branch each time: a push here is live at once.
+# Servers run it through `launcher`, which loads this file from the `stable` branch each time. Work lands on `main`;
+# `stable` only moves forward after the tests pass (see README).
 # Needs Linux, bash 4+, Docker Compose v2.20+ and openssl.
 
 set -uo pipefail

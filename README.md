@@ -24,14 +24,14 @@ obtains TLS certificates).
 2. Once per server:
 
    ```bash
-   sudo curl -fsSL https://raw.githubusercontent.com/raynoinc/rayno-cli/main/launcher -o /usr/local/bin/rayno && sudo chmod 755 /usr/local/bin/rayno && sudo rayno
+   sudo curl -fsSL https://raw.githubusercontent.com/raynoinc/rayno-cli/stable/launcher -o /usr/local/bin/rayno && sudo chmod 755 /usr/local/bin/rayno && sudo rayno
    ```
 
 3. Choose **Install** and give the brand (`acme`), the domain (`example.com`) and the edition (`full`, `shop` or `content`).
    The first time it asks for a GitHub name and an access token, see below.
 4. Open `https://dash.<domain>` and finish setup. Choose S3 as the storage provider.
 
-From then on `sudo rayno` opens the menu. It loads the newest version from this repository every time, so there is nothing to
+From then on `sudo rayno` opens the menu. It loads the newest version of the `stable` branch every time, so there is nothing to
 update; when GitHub does not answer it uses the last one it got. It finds the installations in `/opt` itself.
 
 **Upgrade** asks what to upgrade when there is a frontend, and takes the newest version on Enter. Rayno is backed up first;
@@ -71,7 +71,9 @@ Migrations only go forward, so going back to an older version means restoring a 
 node --test     # Node 20+, Bash and openssl; Docker and the network are faked
 ```
 
-**A push to `main` runs as root on every server the next time someone opens the menu.** Test before pushing, and limit who can
-push. `launcher` is the exception: servers keep the copy they were installed with.
+**A push to `stable` runs as root on every server the next time someone opens the menu.** Work goes to `main`; move `stable`
+forward only after `node --test` passes on the exact commit, with `git push origin main:stable` (fast-forward only). Limit who
+can push to `stable`. `launcher` is the exception: servers keep the copy they were installed with, so a server installed
+before this change keeps reading `main` until its `launcher` is replaced with the command above.
 
 `test/expected` holds the complete files of one installation. When a change to them is intended, edit them by hand.

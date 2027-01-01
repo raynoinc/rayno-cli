@@ -1,0 +1,754 @@
+#!/usr/bin/env bash
+# rayno: menu for installing and running Rayno on a server.
+#
+#   sudo rayno                 opens the menu
+#
+# Comes from Rayno's private registry. On a new server, with a token that may read packages:
+#   sudo docker login ghcr.io
+#   sudo docker run --rm --pull always -v /usr/local/bin:/out ghcr.io/raynoinc/rayno-cli
+# Needs Linux, bash 4+, Docker Compose v2.20+ and openssl.
+
+set -uo pipefail
+
+INSTALL_ROOT=${RAYNO_INSTALL_ROOT:-/opt}
+REGISTRY_DEFAULT=ghcr.io/raynoinc
+COMPOSE_MIN=2.20.0
+MENU_IMAGE=${RAYNO_MENU_IMAGE:-$REGISTRY_DEFAULT/rayno-cli:latest}
+
+# ---------------------------------------------------------------- input
+
+# Every menu action runs in a subshell, so this ends the action and not the menu.
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+valid_brand() { [[ $1 =~ ^[a-z][a-z0-9-]{1,30}$ ]]; }
+valid_domain() { ((${#1} >= 4 && ${#1} <= 253)) && [[ $1 =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$ ]]; }
+valid_version() { [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; }
+valid_image() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]]; }
+valid_optional_image() { [[ -z $1 ]] || valid_image "$1"; }
+valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (($1 <= 65535)); }
+valid_https_port() { valid_port "$1" && [[ $1 != "$http_port" ]]; }
+
+valid_ip() {
+  local part
+  if [[ $1 =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+    for part in "${BASH_REMATCH[@]:1}"; do ((10#$part <= 255)) || return 1; done
+    return 0
+  fi
+  [[ $1 == *:*:* && $1 =~ ^[0-9A-Fa-f:.]+$ ]]
+}
+
+valid_addresses() {
+  local ip list
+  [[ $1 == any ]] && return 0
+  read -ra list <<<"${1//,/ }"
+  ((${#list[@]} > 0)) || return 1
+  for ip in "${list[@]}"; do valid_ip "$ip" || return 1; done
+}
+
+# ask VARIABLE LABEL DEFAULT VALIDATOR HINT: repeats the question until the answer is valid.
+ask() {
+  local reply
+  while :; do
+    read -r -p "$2${3:+ [$3]}: " reply || die 'input closed'
+    reply=${reply:-$3}
+    if "$4" "$reply"; then
+      printf -v "$1" '%s' "$reply"
+      return 0
+    fi
+    echo "  Not valid: $5" >&2
+  done
+}
+
+# choose VARIABLE TITLE OPTION...: a numbered list; stores the chosen option.
+choose() {
+  local target=$1 title=$2 number index
+  shift 2
+  echo "$title"
+  for ((index = 1; index <= $#; index++)); do echo "  $index) ${!index}"; done
+  while :; do
+    read -r -p 'Number [1]: ' number || die 'input closed'
+    number=${number:-1}
+    if [[ $number =~ ^[1-9][0-9]?$ ]] && ((number <= $#)); then
+      printf -v "$target" '%s' "${!number}"
+      return 0
+    fi
+    echo "  Enter a number from 1 to $#" >&2
+  done
+}
+
+# confirm QUESTION DEFAULT(y|n)
+confirm() {
+  local reply
+  read -r -p "$1 (y/n) [$2]: " reply || die 'input closed'
+  reply=${reply:-$2}
+  [[ $reply == [Yy]* ]]
+}
+
+# ---------------------------------------------------------------- docker
+
+require_tools() {
+  local version
+  command -v docker >/dev/null || die 'Docker is not installed'
+  docker info >/dev/null 2>&1 || die 'Docker is installed but not running'
+  version=$(docker compose version --short 2>/dev/null) || die 'the Docker Compose plugin is not installed'
+  version=${version#v}
+  [[ $(printf '%s\n' "$COMPOSE_MIN" "$version" | sort -V | head -n 1) == "$COMPOSE_MIN" ]] ||
+    die "Docker Compose $version is too old; $COMPOSE_MIN or newer is needed"
+}
+
+# dc DIRECTORY ARGS...
+dc() {
+  local directory=$1
+  shift
+  (cd "$directory" && docker compose "$@")
+}
+
+# with_login IMAGE-OR-REGISTRY COMMAND...: when a download fails, offers to log in with a token and tries once more.
+with_login() {
+  local host=${1%%/*}
+  shift
+  "$@" && return 0
+  echo
+  echo "The download from $host failed. The access token may be missing or expired, or the version may not exist."
+  confirm "Log in to $host with a token and try again?" y || return 1
+  docker login "$host" && "$@"
+}
+
+pull_images() { with_login "$(env_value "$1/.env" RAYNO_REGISTRY)" dc "$1" pull; }
+
+start_services() {
+  dc "$1" up -d --wait --wait-timeout 600 || die 'the services did not become healthy; open Logs in the menu'
+}
+
+# Sets `directory`; asks only when the server holds more than one installation.
+pick_installation() {
+  local file found=()
+  for file in "$INSTALL_ROOT"/*/.env; do
+    if [[ -f $file ]] && grep -q '^RAYNO_VERSION=' "$file"; then found+=("${file%/.env}"); fi
+  done
+  ((${#found[@]} > 0)) || die "no installation found in $INSTALL_ROOT; choose Install first"
+  directory=${found[0]}
+  if ((${#found[@]} > 1)); then choose directory 'Which installation?' "${found[@]}"; fi
+  echo "Installation: $directory"
+}
+
+env_value() { sed -n "s/^$2=//p" "$1"; }
+
+# Prints the newest released version of `profile`, read with the login Docker already has. Fails when it cannot tell.
+latest_version() {
+  local host=${registry%%/*} image=${registry#*/}/rayno-$profile-api auth token
+  command -v curl >/dev/null || return 1
+  auth=$(tr -d ' \t\r\n' 2>/dev/null <"${DOCKER_CONFIG:-$HOME/.docker}/config.json" |
+    sed -n "s/.*\"$host\":{\"auth\":\"\([^\"]*\)\".*/\1/p")
+  [[ -n $auth ]] || return 1
+  # Headers go through stdin, so the token never shows in the process list.
+  token=$(curl -fsS -m 20 -H @- "https://$host/token?service=$host&scope=repository:$image:pull" \
+    <<<"Authorization: Basic $auth" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+  [[ -n $token ]] || return 1
+  curl -fsS -m 20 -H @- "https://$host/v2/$image/tags/list?n=1000" <<<"Authorization: Bearer $token" |
+    grep -oE '"[0-9]+\.[0-9]+\.[0-9]+"' | tr -d '"' | sort -V | tail -n 1 | grep .
+}
+
+port_busy() { command -v ss >/dev/null && [[ -n $(ss -Hltn "sport = :$1" 2>/dev/null) ]]; }
+
+# ---------------------------------------------------------------- generated files
+
+generate_secrets() {
+  local key
+  key=$(openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null) || die 'openssl could not create a key'
+  key=${key//$'\r'/}
+  jwt_private_key=${key//$'\n'/\\n}
+  installation_id=rayno-$(openssl rand -hex 8)
+  postgres_password=$(openssl rand -hex 24)
+  redis_password=$(openssl rand -hex 24)
+  s3_access_key=rayno$(openssl rand -hex 6)
+  s3_secret_key=$(openssl rand -hex 32)
+  media_signing_secret=$(openssl rand -hex 48)
+  config_master_key=$(openssl rand -hex 32)
+  crypto_keys="[{\"version\":1,\"aesKeyBase64\":\"$(openssl rand -base64 32)\",\"pepperBase64\":\"$(openssl rand -base64 32)\"}]"
+}
+
+# The brand, made a legal S3 bucket name (3 characters or more, not ending in "-").
+bucket_name() {
+  local name=$1
+  while [[ $name == *- ]]; do name=${name%-}; done
+  ((${#name} >= 3)) || name=$name-media
+  echo "$name"
+}
+
+render_env() {
+  cat <<END
+# Compose variables. Holds passwords: keep this file private and back it up.
+RAYNO_REGISTRY=$registry
+RAYNO_PROFILE=$profile
+RAYNO_VERSION=$version
+HTTP_PORT=$http_port
+HTTPS_PORT=$https_port
+POSTGRES_PASSWORD=$postgres_password
+REDIS_PASSWORD=$redis_password
+S3_ACCESS_KEY=$s3_access_key
+S3_SECRET_KEY=$s3_secret_key
+END
+}
+
+render_api_env() {
+  local bucket
+  bucket=$(bucket_name "$brand")
+  cat <<END
+# API and media worker. Losing the keys below makes stored secrets and sessions unreadable.
+NODE_ENV=production
+RAYNO_HOST=0.0.0.0
+RAYNO_PORT=3100
+RAYNO_LOG_LEVEL=info
+RAYNO_INSTALLATION_ID=$installation_id
+RAYNO_INSTALLATION_PATH=/app/.rayno/installation
+
+RAYNO_DATABASE_URL=postgres://rayno:$postgres_password@postgres:5432/rayno
+RAYNO_DATABASE_SCHEMA=rayno
+RAYNO_REDIS_URL=redis://:$redis_password@redis:6379
+RAYNO_CACHE_KEY_PREFIX=rayno
+RAYNO_CACHE_READINESS_POLICY=required
+
+RAYNO_S3_ENDPOINT=http://minio:9000
+RAYNO_S3_BUCKET=$bucket
+RAYNO_MEDIA_S3_BUCKET=$bucket
+# Signed media links carry this address, so browsers must be able to open it.
+RAYNO_MEDIA_S3_ENDPOINT=https://storage.$domain
+RAYNO_S3_REGION=us-east-1
+RAYNO_S3_ACCESS_KEY_ID=$s3_access_key
+RAYNO_S3_SECRET_ACCESS_KEY=$s3_secret_key
+RAYNO_S3_FORCE_PATH_STYLE=true
+RAYNO_S3_USE_SSL=false
+RAYNO_S3_KEY_PREFIX=rayno
+RAYNO_INTEGRATIONS_TRUSTED_PRIVATE_TARGETS=minio:9000
+# Ready-made Telegram and Bale bot; set both values you received, or leave both empty.
+RAYNO_BOT_RELAY_URL=
+RAYNO_BOT_RELAY_KEY=
+
+# Store defaults, read only while a fresh installation has none saved. Editing them later changes nothing.
+RAYNO_COMMERCE_CURRENCY=$currency
+RAYNO_COMMERCE_CART_TTL_SECONDS=2592000
+RAYNO_COMMERCE_CHECKOUT_TTL_SECONDS=900
+
+RAYNO_MEDIA_QUEUE_MODE=bullmq
+RAYNO_MEDIA_INLINE_WORKER=false
+RAYNO_MEDIA_SIGNING_SECRET=$media_signing_secret
+RAYNO_MEDIA_PUBLIC_BASE_URL=https://api.$domain
+RAYNO_API_BASE_URL=https://api.$domain
+RAYNO_API_PUBLIC_BASE_URL=https://api.$domain
+RAYNO_STOREFRONT_BASE_URL=https://$domain
+RAYNO_API_DOCS_ENABLED=false
+# Caddy is the one proxy in front of the API; without this every visitor shares one rate limit.
+RAYNO_TRUST_PROXY=1
+
+RAYNO_CORS_ALLOWED_ORIGINS=https://dash.$domain,https://$domain,https://www.$domain
+RAYNO_CORS_ALLOW_CREDENTIALS=true
+RAYNO_AUTH_TOKEN_TRANSPORT=browser_cookie
+RAYNO_AUTH_COOKIE_SECURE=true
+RAYNO_AUTH_COOKIE_SAME_SITE=lax
+RAYNO_AUTH_COOKIE_USE_HOST_PREFIX=true
+RAYNO_AUTH_CRYPTO_KEYS='$crypto_keys'
+RAYNO_AUTH_JWT_PRIVATE_KEY_PEM="$jwt_private_key"
+RAYNO_CONFIG_SECRET_MASTER_KEY=$config_master_key
+END
+}
+
+# Quoted heredocs: every ${...} below is for Compose, not for this script.
+render_compose() {
+  {
+    cat <<'END'
+name: __BRAND__
+
+x-defaults: &defaults
+  security_opt: ['no-new-privileges:true']
+  logging:
+    driver: json-file
+    options:
+      max-size: 20m
+      max-file: '5'
+
+services:
+  caddy:
+    <<: *defaults
+    image: ${CADDY_IMAGE:-caddy:2.11.9-alpine}
+    restart: unless-stopped
+    ports:
+      - '${HTTP_PORT:-80}:80'
+      - '${HTTPS_PORT:-443}:443'
+      - '${HTTPS_PORT:-443}:443/udp'
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      default:
+        # The API and the worker reach the public storage address without leaving this server.
+        aliases:
+          - storage.__DOMAIN__
+
+  volume-init:
+    image: ${RAYNO_REGISTRY}/rayno-${RAYNO_PROFILE}-api:${RAYNO_VERSION}
+    user: '0:0'
+    restart: 'no'
+    entrypoint: ['sh', '-c', 'mkdir -p /data && chown -R 1001:1001 /data && chmod 700 /data']
+    volumes:
+      - installation-data:/data
+
+  api:
+    <<: *defaults
+    # One replica only: installation is not safe across several.
+    image: ${RAYNO_REGISTRY}/rayno-${RAYNO_PROFILE}-api:${RAYNO_VERSION}
+    init: true
+    restart: unless-stopped
+    env_file: api.env
+    volumes:
+      - installation-data:/app/.rayno/installation
+    depends_on:
+      volume-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+
+  media-worker:
+    <<: *defaults
+    image: ${RAYNO_REGISTRY}/rayno-${RAYNO_PROFILE}-media-worker:${RAYNO_VERSION}
+    init: true
+    restart: unless-stopped
+    env_file: api.env
+    volumes:
+      - installation-data:/app/.rayno/installation
+    depends_on:
+      api:
+        condition: service_healthy
+    # The image turns the probe off; some Compose versions then fail `up --wait`.
+    healthcheck:
+      test: ['CMD-SHELL', "grep -qa 'dist/main[.]js' /proc/[0-9]*/cmdline"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  admin:
+    <<: *defaults
+    image: ${RAYNO_REGISTRY}/rayno-${RAYNO_PROFILE}-admin:${RAYNO_VERSION}
+    restart: unless-stopped
+    environment:
+      RAYNO_API_BASE_URL: https://api.__DOMAIN__
+
+END
+    if [[ -n $storefront ]]; then
+      cat <<END
+  storefront:
+    image: $storefront
+    <<: *defaults
+    restart: unless-stopped
+    environment:
+      RAYNO_API_URL: http://api:3100
+    depends_on:
+      - api
+
+END
+    fi
+    cat <<'END'
+  postgres:
+    <<: *defaults
+    image: ${POSTGRES_IMAGE:-postgres:18.7-alpine}
+    shm_size: 256m
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: rayno
+      POSTGRES_USER: rayno
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      PGDATA: /var/lib/postgresql/data
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U rayno -d rayno']
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  redis:
+    <<: *defaults
+    image: ${REDIS_IMAGE:-redis:7.4.12-alpine}
+    restart: unless-stopped
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    # noeviction: media jobs live here too, and an evicted job is a lost job.
+    command:
+      - sh
+      - -c
+      - >-
+        exec docker-entrypoint.sh redis-server --save 60 1 --appendonly yes --loglevel warning
+        --maxmemory ${REDIS_MAXMEMORY:-512mb} --maxmemory-policy noeviction
+        --requirepass "$$REDISCLI_AUTH"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  minio:
+    <<: *defaults
+    # MinIO stopped publishing images; this is the maintained community build.
+    image: ${MINIO_IMAGE:-pgsty/minio:RELEASE.2026-08-04T00-00-00Z}
+    restart: unless-stopped
+    command: ['server', '/data', '--console-address', ':9001']
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY}
+      MINIO_BROWSER_REDIRECT_URL: https://console.__DOMAIN__
+    volumes:
+      - minio-data:/data
+
+  minio-init:
+    <<: *defaults
+    image: ${RAYNO_REGISTRY}/rayno-${RAYNO_PROFILE}-api:${RAYNO_VERSION}
+    restart: 'no'
+    env_file: api.env
+    entrypoint: ['node', '/app/infra/docker/create-bucket.mjs']
+    healthcheck:
+      disable: true
+    depends_on:
+      - minio
+
+  backup:
+    <<: *defaults
+    image: ${POSTGRES_IMAGE:-postgres:18.7-alpine}
+    restart: unless-stopped
+    entrypoint: ['sh', '/usr/local/bin/rayno-backup.sh']
+    environment:
+      RAYNO_DATABASE_URL: postgres://rayno:${POSTGRES_PASSWORD}@postgres:5432/rayno
+      RAYNO_BACKUP_HOUR_UTC: ${BACKUP_HOUR_UTC:-0}
+      RAYNO_BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+    volumes:
+      - ./backup.sh:/usr/local/bin/rayno-backup.sh:ro
+      - installation-data:/installation:ro
+      - ./backups:/backups
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  caddy-data:
+  caddy-config:
+  installation-data:
+  postgres-data:
+  redis-data:
+  minio-data:
+END
+  } | sed -e "s/__BRAND__/$brand/g" -e "s/__DOMAIN__/$domain/g"
+}
+
+site_open() { printf '%s {\n\theader Strict-Transport-Security "max-age=31536000"\n' "$1"; }
+site_close() { printf '\treverse_proxy %s\n}\n' "$1"; }
+
+render_caddyfile() {
+  site_open "api.$domain"
+  # First-time setup has no login yet, so whoever reaches it first owns the system.
+  if [[ $addresses != any ]]; then
+    printf '\t@setup {\n\t\tmethod POST\n\t\tpath /installation/*\n\t\tnot remote_ip %s\n\t}\n' "$addresses"
+    printf '\t# The admin panel calls from another origin: without these headers the browser hides the reason.\n'
+    printf '\theader @setup {\n\t\tAccess-Control-Allow-Origin "https://dash.%s"\n' "$domain"
+    printf '\t\tAccess-Control-Allow-Credentials "true"\n\t\tContent-Type "application/json"\n\t}\n'
+    printf '\trespond @setup `%s` 403\n' \
+      '{"code":"INSTALLATION_ADDRESS_NOT_ALLOWED","message":"Setup is not allowed from this address","address":"{remote_host}"}'
+  fi
+  site_close api:3100
+  echo
+  site_open "dash.$domain"
+  site_close admin:80
+  echo
+  site_open "console.$domain"
+  site_close minio:9001
+  echo
+  site_open "storage.$domain"
+  site_close minio:9000
+  if [[ -n $storefront ]]; then
+    echo
+    site_open "$domain, www.$domain"
+    site_close storefront:3000
+  fi
+}
+
+# Runs in the `backup` service.
+render_backup_script() {
+  cat <<'END'
+#!/bin/sh
+# Daily backup of the database and the installation directory (keys).
+# Run one now:  docker compose ... run --rm backup now
+set -eu
+
+target=/backups
+umask 077
+
+backup() {
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  work="$target/.partial-$stamp"
+  mkdir -p "$work"
+  # Kept apart from the dump: whoever holds both can read every stored secret.
+  mkdir -p "$target/database" "$target/installation"
+  if pg_dump --format=custom --no-owner --file="$work/database.dump" "$RAYNO_DATABASE_URL" \
+    && pg_restore --list "$work/database.dump" >/dev/null \
+    && tar -czf "$work/installation.tar.gz" -C /installation .; then
+    mv "$work/database.dump" "$target/database/rayno-$stamp.dump"
+    mv "$work/installation.tar.gz" "$target/installation/rayno-$stamp.tar.gz"
+    rmdir "$work"
+    # Old copies go only after a new one exists, so a failing backup never empties the folder.
+    find "$target/database" "$target/installation" -type f -name 'rayno-*' \
+      -mtime "+$RAYNO_BACKUP_KEEP_DAYS" -delete
+    date -u +%s >"$target/last-success"
+    echo "Backup finished: $stamp"
+  else
+    rm -rf "$work"
+    echo "BACKUP FAILED: $stamp" >&2
+    return 1
+  fi
+}
+
+case "${RAYNO_BACKUP_HOUR_UTC:-}" in
+  [0-9] | 1[0-9] | 2[0-3]) ;;
+  *) echo "RAYNO_BACKUP_HOUR_UTC must be 0-23" >&2; exit 1 ;;
+esac
+case "${RAYNO_BACKUP_KEEP_DAYS:-}" in
+  '' | *[!0-9]* | 0) echo "RAYNO_BACKUP_KEEP_DAYS must be a positive number" >&2; exit 1 ;;
+esac
+
+if [ "${1:-}" = now ]; then
+  backup
+  exit
+fi
+
+while :; do
+  now=$(date -u +%s)
+  next=$((now / 86400 * 86400 + RAYNO_BACKUP_HOUR_UTC * 3600))
+  [ "$next" -gt "$now" ] || next=$((next + 86400))
+  sleep $((next - now))
+  backup || true
+done
+END
+}
+
+# Never overwrites an installation: its secrets cannot be regenerated.
+write_installation() {
+  [[ ! -e $directory/.env ]] || die "$directory already holds an installation; use Upgrade"
+  generate_secrets
+  umask 077
+  mkdir -p "$directory" && chmod 700 "$directory" || die "cannot create $directory"
+  # .env goes last: it marks a complete installation.
+  render_api_env >"$directory/api.env" &&
+    render_compose >"$directory/compose.yml" &&
+    render_caddyfile >"$directory/Caddyfile" &&
+    render_backup_script >"$directory/backup.sh" &&
+    chmod 644 "$directory/compose.yml" "$directory/Caddyfile" "$directory/backup.sh" &&
+    render_env >"$directory/.env" || die "cannot write to $directory"
+}
+
+# ---------------------------------------------------------------- menu actions
+
+print_addresses() {
+  local name
+  for name in api dash console storage; do echo "  $name.$domain"; done
+  if [[ -n $storefront ]]; then printf '  %s\n' "$domain" "www.$domain"; fi
+}
+
+# Three questions: brand, domain, profile. The rest is worked out, and asked only when that fails.
+# action_install custom: asks everything.
+action_install() {
+  local custom=${1:-} brand domain profile version addresses currency=IRT http_port=80 https_port=443 storefront=''
+  local registry=$REGISTRY_DEFAULT directory latest ssh_client
+  # sudo usually drops SSH_CLIENT; `who` still knows where this terminal came from.
+  ssh_client=${SSH_CLIENT:-$(who -m 2>/dev/null | sed -n 's/.*(\(.*\))$/\1/p')}
+  ssh_client=${ssh_client%% *}
+  valid_ip "$ssh_client" || ssh_client=''
+  require_tools
+  command -v openssl >/dev/null || die 'openssl is not installed'
+
+  ask brand 'Brand, without a dot (acme)' '' valid_brand 'lowercase letters, digits and "-", no dot, 2-31 characters'
+  directory=$INSTALL_ROOT/$brand
+  [[ ! -e $directory/.env ]] || die "$directory already holds an installation; use Upgrade"
+  ask domain 'Domain (example.com)' '' valid_domain 'a plain lowercase host name such as example.com'
+  choose profile 'Edition' full shop content
+
+  if [[ -n $custom ]]; then ask registry 'Image registry' "$registry" valid_image 'a registry prefix such as ghcr.io/raynoinc'; fi
+  latest=$(latest_version 2>/dev/null) || latest=''
+  version=$latest
+  if [[ -n $custom || -z $version ]]; then ask version 'Image version (x.y.z)' "$latest" valid_version 'x.y.z, without a leading v'; fi
+  addresses=$ssh_client
+  if [[ -n $custom || -z $addresses ]]; then
+    ask addresses 'IP address allowed to run first-time setup, or "any"' "$ssh_client" valid_addresses \
+      'IP addresses separated by commas, or "any"'
+  fi
+  if [[ $addresses != any ]]; then read -r addresses <<<"$(tr -s ', ' ' ' <<<"$addresses")"; fi
+  if [[ -n $custom ]] || port_busy 80 || port_busy 443; then
+    [[ -n $custom ]] || echo 'Port 80 or 443 is already used on this server. Choose free ports and forward 80 and 443 to them.'
+    ask http_port 'HTTP port' 80 valid_port 'a whole number from 1 to 65535'
+    ask https_port 'HTTPS port' 443 valid_https_port 'a whole number from 1 to 65535, different from the HTTP port'
+  fi
+  if [[ -n $custom ]]; then
+    if [[ $profile != content ]]; then choose currency 'Store currency (fixed after the first start)' IRT IRR; fi
+    ask storefront 'Storefront image (empty for none)' '' valid_optional_image 'an image such as ghcr.io/owner/name:1.0.0'
+  fi
+
+  echo
+  echo "Installing $brand ($profile $version) on $domain in $directory"
+  if [[ $profile != content ]]; then echo "Store currency: $currency"; fi
+  echo "First-time setup allowed from: $addresses"
+  echo 'DNS records that must point to this server:'
+  print_addresses
+  echo
+
+  write_installation
+  echo "Written to $directory. Back up .env and api.env now."
+  pull_images "$directory" || die 'could not download the images; the files are written, choose Restart to try again'
+  start_services "$directory"
+  echo "Started. Finish setup at https://dash.$domain"
+  if [[ $addresses == any ]]; then echo 'WARNING: setup is open to anyone who reaches the server. Finish it now.'; fi
+}
+
+action_upgrade() {
+  local directory version current
+  require_tools
+  pick_installation
+  current=$(env_value "$directory/.env" RAYNO_VERSION)
+  ask version "New version (now $current)" '' valid_version 'x.y.z, without a leading v'
+  [[ $version != "$current" ]] || die "already on $current"
+  # A version set in the environment wins over .env: nothing changes until the images are here.
+  RAYNO_VERSION=$version pull_images "$directory" || die "could not download $version; nothing was changed"
+  # Migrations only go forward, so this backup is the way back to the running version.
+  if [[ -f $directory/backup.sh ]]; then
+    confirm "Back up, then upgrade from $current to $version?" y || die 'cancelled; nothing was changed'
+    dc "$directory" run --rm backup now || die 'the backup failed; the version was not changed'
+  else
+    confirm 'This installation has no backup service. Did you back it up yourself?' n || die 'cancelled; nothing was changed'
+  fi
+  sed -i "s/^RAYNO_VERSION=.*/RAYNO_VERSION=$version/" "$directory/.env" || die 'could not change the version'
+  start_services "$directory"
+  echo "Was $current, now $version."
+}
+
+action_status() {
+  local directory domain storefront='' stamp=''
+  pick_installation
+  domain=$(sed -n 's#^RAYNO_API_PUBLIC_BASE_URL=https://api\.##p' "$directory/api.env")
+  if grep -q '^  storefront:' "$directory/compose.yml"; then storefront=yes; fi
+  echo "Version: $(env_value "$directory/.env" RAYNO_VERSION) ($(env_value "$directory/.env" RAYNO_PROFILE))"
+  if [[ -f $directory/backups/last-success ]]; then stamp=$(<"$directory/backups/last-success"); fi
+  echo "Last backup: $([[ -n $stamp ]] && date -d "@$stamp" '+%Y-%m-%d %H:%M' || echo none)"
+  echo 'Addresses:'
+  print_addresses
+  echo
+  dc "$directory" ps -a
+}
+
+action_logs() {
+  local directory service services
+  pick_installation
+  mapfile -t services < <(dc "$directory" config --services | sort)
+  choose service 'Which service?' all "${services[@]}"
+  if [[ $service == all ]]; then service=''; fi
+  echo 'Press Ctrl+C to return to the menu.'
+  # Ctrl+C ends the log stream only; the menu ignores it meanwhile.
+  dc "$directory" logs --tail 100 -f ${service:+"$service"} || true
+}
+
+action_backup() {
+  local directory
+  pick_installation
+  [[ -f $directory/backup.sh ]] || die 'this installation has no backup service'
+  dc "$directory" run --rm backup now || die 'the backup failed'
+  echo "Saved in $directory/backups. Copy that folder to another machine; uploaded media is not in it."
+}
+
+action_restart() {
+  local directory
+  pick_installation
+  confirm 'The site is unavailable for a short time. Restart?' y || die 'cancelled'
+  # "up" first, so a stopped installation and edited settings are picked up too.
+  if ! dc "$directory" up -d; then
+    # The usual reason is an installation whose images were never downloaded.
+    pull_images "$directory" || die 'could not download the images'
+    dc "$directory" up -d || die 'the services did not start; open Logs in the menu'
+  fi
+  dc "$directory" restart || die 'could not restart the services'
+  start_services "$directory"
+}
+
+action_stop() {
+  local directory
+  pick_installation
+  confirm 'The site goes offline until you choose Restart. No data is deleted. Stop?' n || die 'cancelled'
+  dc "$directory" stop || die 'could not stop the services'
+}
+
+action_update_menu() {
+  require_tools
+  with_login "$MENU_IMAGE" docker run --rm --pull always -v /usr/local/bin:/out "$MENU_IMAGE" || die 'the menu was not updated'
+}
+
+# ---------------------------------------------------------------- menu
+
+run_action() {
+  echo
+  trap ':' INT
+  ("$@")
+  trap - INT
+  echo
+  read -r -p 'Press Enter for the menu ' _ || exit 0
+}
+
+menu() {
+  local choice
+  while :; do
+    cat <<'END'
+
+  Rayno - what do you want to do?
+
+  1) Install        new installation: brand, domain, edition
+  2) Upgrade        move to another version (backs up first)
+  3) Status         version, addresses, services, last backup
+  4) Logs           follow the logs of a service
+  5) Backup         back up the database and keys now
+  6) Restart        restart or start the services
+  7) Stop           take the site offline
+  8) Update menu    get the newest version of this menu
+  9) Custom install also choose version, currency, ports, storefront
+  0) Exit
+
+END
+    read -r -p 'Number: ' choice || exit 0
+    case $choice in
+      1) run_action action_install ;;
+      2) run_action action_upgrade ;;
+      3) run_action action_status ;;
+      4) run_action action_logs ;;
+      5) run_action action_backup ;;
+      6) run_action action_restart ;;
+      7) run_action action_stop ;;
+      8) if (action_update_menu); then exec /usr/local/bin/rayno; fi ;;
+      9) run_action action_install custom ;;
+      0 | q) exit 0 ;;
+      *) echo 'Enter a number from the list.' ;;
+    esac
+  done
+}
+
+# Sourcing the file (the test does) defines the functions without opening the menu.
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  if ((BASH_VERSINFO[0] < 4)); then die 'bash 4 or newer is needed'; fi
+  if (($# > 0)); then
+    echo 'Usage: sudo rayno   (opens the menu; takes no arguments)'
+    [[ $1 == -h || $1 == --help ]]
+    exit
+  fi
+  ((EUID == 0)) || die 'run it as root: sudo rayno'
+  menu
+fi

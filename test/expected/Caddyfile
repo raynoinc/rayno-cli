@@ -1,0 +1,36 @@
+api.example.com {
+	header Strict-Transport-Security "max-age=31536000"
+	@setup {
+		method POST
+		path /installation/*
+		not remote_ip 1.2.3.4 2001:db8::1
+	}
+	# The admin panel calls from another origin: without these headers the browser hides the reason.
+	header @setup {
+		Access-Control-Allow-Origin "https://dash.example.com"
+		Access-Control-Allow-Credentials "true"
+		Content-Type "application/json"
+	}
+	respond @setup `{"code":"INSTALLATION_ADDRESS_NOT_ALLOWED","message":"Setup is not allowed from this address","address":"{remote_host}"}` 403
+	reverse_proxy api:3100
+}
+
+dash.example.com {
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy admin:80
+}
+
+console.example.com {
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy minio:9001
+}
+
+storage.example.com {
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy minio:9000
+}
+
+example.com, www.example.com {
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy storefront:3000
+}

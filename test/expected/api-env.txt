@@ -1,0 +1,55 @@
+# API and media worker. Losing the keys below makes stored secrets and sessions unreadable.
+NODE_ENV=production
+RAYNO_HOST=0.0.0.0
+RAYNO_PORT=3100
+RAYNO_LOG_LEVEL=info
+RAYNO_INSTALLATION_ID=<installationId>
+RAYNO_INSTALLATION_PATH=/app/.rayno/installation
+
+RAYNO_DATABASE_URL=postgres://rayno:<postgresPassword>@postgres:5432/rayno
+RAYNO_DATABASE_SCHEMA=rayno
+RAYNO_REDIS_URL=redis://:<redisPassword>@redis:6379
+RAYNO_CACHE_KEY_PREFIX=rayno
+RAYNO_CACHE_READINESS_POLICY=required
+
+RAYNO_S3_ENDPOINT=http://minio:9000
+RAYNO_S3_BUCKET=acme
+RAYNO_MEDIA_S3_BUCKET=acme
+# Signed media links carry this address, so browsers must be able to open it.
+RAYNO_MEDIA_S3_ENDPOINT=https://storage.example.com
+RAYNO_S3_REGION=us-east-1
+RAYNO_S3_ACCESS_KEY_ID=<s3AccessKey>
+RAYNO_S3_SECRET_ACCESS_KEY=<s3SecretKey>
+RAYNO_S3_FORCE_PATH_STYLE=true
+RAYNO_S3_USE_SSL=false
+RAYNO_S3_KEY_PREFIX=rayno
+RAYNO_INTEGRATIONS_TRUSTED_PRIVATE_TARGETS=minio:9000
+# Ready-made Telegram and Bale bot; set both values you received, or leave both empty.
+RAYNO_BOT_RELAY_URL=
+RAYNO_BOT_RELAY_KEY=
+
+# Store defaults, read only while a fresh installation has none saved. Editing them later changes nothing.
+RAYNO_COMMERCE_CURRENCY=IRR
+RAYNO_COMMERCE_CART_TTL_SECONDS=2592000
+RAYNO_COMMERCE_CHECKOUT_TTL_SECONDS=900
+
+RAYNO_MEDIA_QUEUE_MODE=bullmq
+RAYNO_MEDIA_INLINE_WORKER=false
+RAYNO_MEDIA_SIGNING_SECRET=<mediaSigningSecret>
+RAYNO_MEDIA_PUBLIC_BASE_URL=https://api.example.com
+RAYNO_API_BASE_URL=https://api.example.com
+RAYNO_API_PUBLIC_BASE_URL=https://api.example.com
+RAYNO_STOREFRONT_BASE_URL=https://example.com
+RAYNO_API_DOCS_ENABLED=false
+# Caddy is the one proxy in front of the API; without this every visitor shares one rate limit.
+RAYNO_TRUST_PROXY=1
+
+RAYNO_CORS_ALLOWED_ORIGINS=https://dash.example.com,https://example.com,https://www.example.com
+RAYNO_CORS_ALLOW_CREDENTIALS=true
+RAYNO_AUTH_TOKEN_TRANSPORT=browser_cookie
+RAYNO_AUTH_COOKIE_SECURE=true
+RAYNO_AUTH_COOKIE_SAME_SITE=lax
+RAYNO_AUTH_COOKIE_USE_HOST_PREFIX=true
+RAYNO_AUTH_CRYPTO_KEYS='<cryptoKeys>'
+RAYNO_AUTH_JWT_PRIVATE_KEY_PEM="<jwtPrivateKey>"
+RAYNO_CONFIG_SECRET_MASTER_KEY=<configMasterKey>

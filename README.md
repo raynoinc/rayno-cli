@@ -65,6 +65,11 @@ Every night, and before each upgrade, the database and the keys are saved to `/o
 `BACKUP_HOUR_UTC` and `BACKUP_KEEP_DAYS` in `.env`). Copy that folder to another machine. Uploaded media is not in it.
 Migrations only go forward, so going back to an older version means restoring a backup.
 
+**Restore** lists the ten newest backups and puts one back: the database and the keys, with the Rayno version that made it.
+The current state is backed up first, and its file is named when the restore ends, so a restore can be undone the same way.
+Uploaded files (MinIO) are not in a backup and are not touched. Each backup records its version in a `.version` file next to
+the dump; backups from before that have none, and the menu asks for the version.
+
 ## Development
 
 ```bash

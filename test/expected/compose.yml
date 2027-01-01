@@ -161,6 +161,8 @@ services:
       RAYNO_DATABASE_URL: postgres://rayno:${POSTGRES_PASSWORD}@postgres:5432/rayno
       RAYNO_BACKUP_HOUR_UTC: ${BACKUP_HOUR_UTC:-0}
       RAYNO_BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+      # Written next to each backup, so a restore brings back the version that made it.
+      RAYNO_VERSION: ${RAYNO_VERSION}
     volumes:
       - ./backup.sh:/usr/local/bin/rayno-backup.sh:ro
       - installation-data:/installation:ro

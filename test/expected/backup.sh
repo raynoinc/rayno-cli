@@ -17,6 +17,7 @@ backup() {
     && tar -czf "$work/installation.tar.gz" -C /installation .; then
     mv "$work/database.dump" "$target/database/rayno-$stamp.dump"
     mv "$work/installation.tar.gz" "$target/installation/rayno-$stamp.tar.gz"
+    printf '%s\n' "${RAYNO_VERSION:-unknown}" >"$target/database/rayno-$stamp.version"
     rmdir "$work"
     # Old copies go only after a new one exists, so a failing backup never empties the folder.
     find "$target/database" "$target/installation" -type f -name 'rayno-*' \

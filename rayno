@@ -127,8 +127,29 @@ registry_host() {
 
 pull_images() { with_login "$(env_value "$1/.env" RAYNO_REGISTRY)" dc "$1" pull; }
 
+# Polls instead of `up --wait`: Compose counts a run-once service (volume-init, minio-init) that exits 0 as a failure.
 start_services() {
-  dc "$1" up -d --wait --wait-timeout 600 || die 'the services did not become healthy; open Logs in the menu'
+  local directory=$1 deadline=$((SECONDS + 600)) verdict
+  dc "$directory" up -d || die 'the services did not start; open Logs in the menu'
+  while :; do
+    verdict=$(dc "$directory" ps -a --format '{{.Service}}|{{.State}}|{{.Health}}|{{.ExitCode}}' | awk -F'|' '
+      $1 == "volume-init" || $1 == "minio-init" {
+        if ($2 == "exited" && $4 == 0) next
+        if ($2 == "exited" || $2 == "dead") bad = 1; else pending = 1
+        next
+      }
+      $2 == "running" && ($3 == "" || $3 == "healthy") { next }
+      $2 == "running" && $3 == "starting" || $2 == "created" || $2 == "starting" { pending = 1; next }
+      { bad = 1 }
+      END { if (bad) print "failed"; else if (pending) print "pending" }')
+    case $verdict in
+      failed) die 'the services did not become healthy; open Logs in the menu' ;;
+      pending) ;;
+      *) return 0 ;;
+    esac
+    ((SECONDS < deadline)) || die 'the services did not become healthy in time; open Logs in the menu'
+    sleep 3
+  done
 }
 
 # Sets `directory`; asks only when the server holds more than one installation.
@@ -468,6 +489,8 @@ END
       RAYNO_DATABASE_URL: postgres://rayno:${POSTGRES_PASSWORD}@postgres:5432/rayno
       RAYNO_BACKUP_HOUR_UTC: ${BACKUP_HOUR_UTC:-0}
       RAYNO_BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+      # Written next to each backup, so a restore brings back the version that made it.
+      RAYNO_VERSION: ${RAYNO_VERSION}
     volumes:
       - ./backup.sh:/usr/local/bin/rayno-backup.sh:ro
       - installation-data:/installation:ro
@@ -540,6 +563,7 @@ backup() {
     && tar -czf "$work/installation.tar.gz" -C /installation .; then
     mv "$work/database.dump" "$target/database/rayno-$stamp.dump"
     mv "$work/installation.tar.gz" "$target/installation/rayno-$stamp.tar.gz"
+    printf '%s\n' "${RAYNO_VERSION:-unknown}" >"$target/database/rayno-$stamp.version"
     rmdir "$work"
     # Old copies go only after a new one exists, so a failing backup never empties the folder.
     find "$target/database" "$target/installation" -type f -name 'rayno-*' \
@@ -834,6 +858,43 @@ action_restart() {
   start_services "$directory"
 }
 
+# Puts back a backup: the database and the keys. Uploaded files are not in a backup and are not touched.
+action_restore() {
+  local directory file stamp version current safety
+  require_tools
+  pick_installation
+  mapfile -t files < <(ls -1t "$directory"/backups/database/rayno-*.dump 2>/dev/null | head -n 10)
+  ((${#files[@]} > 0)) || die 'there is no backup yet; choose Backup first'
+  choose file 'Which backup?' "${files[@]}"
+  stamp=${file##*/rayno-}
+  stamp=${stamp%.dump}
+  [[ -f $directory/backups/installation/rayno-$stamp.tar.gz ]] || die "the backup $stamp has no keys file; it cannot be restored"
+  version=$(cat "$directory/backups/database/rayno-$stamp.version" 2>/dev/null) || version=''
+  current=$(env_value "$directory/.env" RAYNO_VERSION)
+  if [[ -z $version ]]; then
+    ask version 'Rayno version that made this backup (x.y.z)' "$current" valid_version 'x.y.z, without a leading v'
+  fi
+  echo "Backup of $stamp, Rayno $version. The current data is backed up first, so this can be undone."
+  confirm 'Replace the current database and keys with this backup?' n || die 'cancelled; nothing was changed'
+  RAYNO_VERSION=$version pull_images "$directory" || die "could not download $version; nothing was changed"
+  dc "$directory" run --rm backup now || die 'the backup before the restore failed; nothing was changed'
+  safety=$(ls -1t "$directory"/backups/database/rayno-*.dump | head -n 1)
+  dc "$directory" stop api media-worker admin $(frontend_service "$directory") || die 'could not stop the services'
+  dc "$directory" up -d --wait --wait-timeout 120 postgres || die 'the database did not start'
+  sed -i "s/^RAYNO_VERSION=.*/RAYNO_VERSION=$version/" "$directory/.env" || die 'could not change the version'
+  # The database is dropped and created again, so tables made after the backup do not stay behind.
+  dc "$directory" run --rm --no-deps --entrypoint sh backup -c \
+    'set -e; psql "${RAYNO_DATABASE_URL%/rayno}/postgres" -v ON_ERROR_STOP=1 -q -c "DROP DATABASE IF EXISTS rayno" -c "CREATE DATABASE rayno"; pg_restore --no-owner --exit-on-error --dbname="$RAYNO_DATABASE_URL" "$1"' \
+    sh "/backups/database/rayno-$stamp.dump" ||
+    die "the database was not restored; the state before is in $(basename "$safety")"
+  dc "$directory" run --rm --no-deps -v "$directory/backups:/backups:ro" --entrypoint sh volume-init -c \
+    'find /data -mindepth 1 -delete && tar -xzf "$1" -C /data && chown -R 1001:1001 /data && chmod 700 /data' \
+    sh "/backups/installation/rayno-$stamp.tar.gz" ||
+    die "the keys were not restored; the database is restored, run Restore again with $(basename "$safety") to go back"
+  start_services "$directory"
+  echo "Restored $stamp (Rayno $version). The state before is in $(basename "$safety")."
+}
+
 action_stop() {
   local directory
   pick_installation
@@ -868,6 +929,7 @@ menu() {
   7) Stop           take the site offline
   8) Custom install also choose version, currency, ports, frontend
   9) Add frontend   serve your own site on the domain
+  10) Restore       put back a backup of the database and keys
   0) Exit
 
 END
@@ -882,6 +944,7 @@ END
       7) run_action action_stop ;;
       8) run_action action_install custom ;;
       9) run_action action_add_frontend ;;
+      10) run_action action_restore ;;
       0 | q) exit 0 ;;
       *) echo 'Enter a number from the list.' ;;
     esac

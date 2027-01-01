@@ -47,7 +47,10 @@ esac
   const file = (name) => readFileSync(`${root}/opt/${name}`, 'utf8');
   return {
     file,
-    write: (name, text) => writeFileSync(`${root}/opt/${name}`, text),
+    write(name, text) {
+      mkdirSync(path.dirname(`${root}/opt/${name}`), { recursive: true });
+      writeFileSync(`${root}/opt/${name}`, text);
+    },
     has: (name) => existsSync(`${root}/opt/${name}`),
     calls: () => (existsSync(`${root}/log`) ? readFileSync(`${root}/log`, 'utf8').trim().split('\n') : []),
     /** Opens the menu and types the given lines. */
@@ -167,7 +170,7 @@ test('upgrade backs up first and changes only the version', (t) => {
   assert.match(host.type(['2', '0.2.0', '', '', '0']), /Was 0\.1\.0, now 0\.2\.0/);
   assert.equal(host.file('acme/.env'), before.replace('VERSION=0.1.0', 'VERSION=0.2.0'));
   assert.deepEqual(host.calls().slice(earlier).filter((call) => !/version|info/.test(call)), [
-    'compose pull', 'compose run --rm backup now', 'compose up -d --wait --wait-timeout 600',
+    'compose pull', 'compose run --rm backup now', 'compose up -d', 'compose ps -a --format {{.Service}}|{{.State}}|{{.Health}}|{{.ExitCode}}',
   ]);
 });
 
@@ -315,6 +318,55 @@ test('stop needs an explicit yes', (t) => {
   assert.ok(!host.calls().includes('compose stop'));
   host.type(['7', 'y', '', '0']);
   assert.ok(host.calls().includes('compose stop'));
+});
+
+/** A backup as the nightly job leaves it: the database dump, the keys, and the version that made them. */
+function backupOf(host, stamp = '20260101T000000Z', version = '0.1.0') {
+  host.write(`acme/backups/database/rayno-${stamp}.dump`, 'dump');
+  host.write(`acme/backups/database/rayno-${stamp}.version`, `${version}\n`);
+  host.write(`acme/backups/installation/rayno-${stamp}.tar.gz`, 'keys');
+}
+
+test('restore puts back the database and keys of a backup, after a backup of the current state', (t) => {
+  const host = server(t);
+  host.type(install());
+  backupOf(host);
+  const earlier = host.calls().length;
+  const output = host.type(['10', '', 'y', '', '0']);
+  assert.match(output, /Restored 20260101T000000Z \(Rayno 0\.1\.0\)/);
+  const calls = host.calls().slice(earlier);
+  const safety = calls.indexOf('compose run --rm backup now');
+  assert.ok(safety >= 0);
+  assert.ok(calls.indexOf('compose stop api media-worker admin') > safety);
+  assert.ok(calls.some((call) => /DROP DATABASE IF EXISTS rayno.*pg_restore --no-owner --exit-on-error/.test(call)));
+  assert.ok(calls.some((call) => /find \/data -mindepth 1 -delete/.test(call) && /rayno-20260101T000000Z\.tar\.gz/.test(call)));
+  assert.ok(calls.includes('compose up -d'));
+  assert.ok(calls.at(-1).startsWith('compose ps -a'));
+});
+
+test('restore brings back the version of the backup', (t) => {
+  const host = server(t);
+  host.type(install());
+  backupOf(host, '20260101T000000Z', '0.0.9');
+  host.type(['10', '', 'y', '', '0']);
+  assert.equal(parseEnv(host.file('acme/.env')).RAYNO_VERSION, '0.0.9');
+});
+
+test('a failed restore names the backup taken before it', (t) => {
+  const host = server(t);
+  host.type(install());
+  backupOf(host);
+  const earlier = host.calls().length;
+  const output = host.type(['10', '', 'y', '', '0'], { FAKE_FAIL: 'pg_restore' });
+  assert.match(output, /the database was not restored; the state before is in rayno-\S+\.dump/);
+  assert.ok(!host.calls().slice(earlier).includes('compose up -d'));
+});
+
+test('restore says so when there is no backup, and changes nothing', (t) => {
+  const host = server(t);
+  host.type(install());
+  assert.match(host.type(['10', '', '0']), /there is no backup yet/);
+  assert.ok(!host.calls().some((call) => /stop|DROP/.test(call)));
 });
 
 test('refuses an old Docker Compose', (t) => {

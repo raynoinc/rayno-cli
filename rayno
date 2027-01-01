@@ -11,6 +11,7 @@ set -uo pipefail
 INSTALL_ROOT=${RAYNO_INSTALL_ROOT:-/opt}
 REGISTRY_DEFAULT=ghcr.io/raynoinc
 COMPOSE_MIN=2.20.0
+PORT_QUESTION='Port the frontend listens on inside its container'
 
 # ---------------------------------------------------------------- input
 
@@ -107,13 +108,20 @@ dc() {
 
 # with_login IMAGE-OR-REGISTRY COMMAND...: when a download fails, offers to log in with a token and tries once more.
 with_login() {
-  local host=${1%%/*}
+  local host
+  host=$(registry_host "$1")
   shift
   "$@" && return 0
   echo
   echo "The download from $host failed. The access token may be missing or expired, or the version may not exist."
   confirm "Log in to $host with a token and try again?" y || return 1
   docker login "$host" && "$@"
+}
+
+# Docker reads "owner/name" as an image on Docker Hub.
+registry_host() {
+  local host=${1%%/*}
+  if [[ $1 == */* && ( $host == *[.:]* || $host == localhost ) ]]; then echo "$host"; else echo docker.io; fi
 }
 
 pull_images() { with_login "$(env_value "$1/.env" RAYNO_REGISTRY)" dc "$1" pull; }
@@ -168,8 +176,18 @@ latest_tag() {
 
 latest_version() { latest_tag "$registry/rayno-$profile-api"; }
 
-storefront_image() { sed -n '/^  storefront:/,/^  [a-z]/ s/^    image: *//p' "$1/compose.yml"; }
-set_storefront_image() { sed -i "/^  storefront:/,/^  [a-z]/ s#^    image: .*#    image: $2#" "$1/compose.yml"; }
+# The frontend's service name; empty when there is none. Older installations call it "storefront".
+frontend_service() { sed -nE 's/^  (frontend|storefront):.*/\1/p' "$1/compose.yml" | head -n 1; }
+# These two read `service`.
+frontend_image() { sed -n "/^  $service:/,/^  [a-z]/ s/^    image: *//p" "$1/compose.yml"; }
+set_frontend_image() { sed -i "/^  $service:/,/^  [a-z]/ s#^    image: .*#    image: $2#" "$1/compose.yml"; }
+
+# ask_tag LABEL: sets `new` to a tag of `image`; Enter takes the newest one when the registry tells it (`latest`).
+ask_tag() {
+  ask new "$1" "$latest" valid_tag 'an image tag such as 1.2.0'
+  # Some images are tagged v1.2.0; typing 1.2.0 is enough.
+  if [[ $latest == v* && $new == [0-9]* ]]; then new=v$new; fi
+}
 
 port_busy() { command -v ss >/dev/null && [[ -n $(ss -Hltn "sport = :$1" 2>/dev/null) ]]; }
 
@@ -275,6 +293,19 @@ RAYNO_CONFIG_SECRET_MASTER_KEY=$config_master_key
 END
 }
 
+# render_frontend_service DEFAULTS-LINE
+render_frontend_service() {
+  printf '%s\n' '  frontend:' "    image: $frontend" ${1:+"$1"}
+  cat <<'END'
+    restart: unless-stopped
+    environment:
+      RAYNO_API_URL: http://api:3100
+    depends_on:
+      - api
+
+END
+}
+
 # Quoted heredocs: every ${...} below is for Compose, not for this script.
 render_compose() {
   {
@@ -361,19 +392,7 @@ services:
       RAYNO_API_BASE_URL: https://api.__DOMAIN__
 
 END
-    if [[ -n $storefront ]]; then
-      cat <<END
-  storefront:
-    image: $storefront
-    <<: *defaults
-    restart: unless-stopped
-    environment:
-      RAYNO_API_URL: http://api:3100
-    depends_on:
-      - api
-
-END
-    fi
+    if [[ -n $frontend ]]; then render_frontend_service '    <<: *defaults'; fi
     cat <<'END'
   postgres:
     <<: *defaults
@@ -491,10 +510,10 @@ render_caddyfile() {
   echo
   site_open "storage.$domain"
   site_close minio:9000
-  if [[ -n $storefront ]]; then
+  if [[ -n $frontend ]]; then
     echo
     site_open "$domain, www.$domain"
-    site_close storefront:3000
+    site_close "frontend:$frontend_port"
   fi
 }
 
@@ -576,13 +595,13 @@ write_installation() {
 print_addresses() {
   local name
   for name in api dash console storage; do echo "  $name.$domain"; done
-  if [[ -n $storefront ]]; then printf '  %s\n' "$domain" "www.$domain"; fi
+  if [[ -n $frontend ]]; then printf '  %s\n' "$domain" "www.$domain"; fi
 }
 
 # Three questions: brand, domain, profile. The rest is worked out, and asked only when that fails.
 # action_install custom: asks everything.
 action_install() {
-  local custom=${1:-} brand domain profile version addresses currency=IRT http_port=80 https_port=443 storefront=''
+  local custom=${1:-} brand domain profile version addresses currency=IRT http_port=80 https_port=443 frontend='' frontend_port=3000
   local registry=$REGISTRY_DEFAULT directory latest ssh_client
   # sudo usually drops SSH_CLIENT; `who` still knows where this terminal came from.
   ssh_client=${SSH_CLIENT:-$(who -m 2>/dev/null | sed -n 's/.*(\(.*\))$/\1/p')}
@@ -615,7 +634,8 @@ action_install() {
   fi
   if [[ -n $custom ]]; then
     if [[ $profile != content ]]; then choose currency 'Store currency (fixed after the first start)' IRT IRR; fi
-    ask storefront 'Storefront image (empty for none)' '' valid_optional_image 'an image such as ghcr.io/owner/name:1.0.0'
+    ask frontend 'Frontend image (empty for none)' '' valid_optional_image 'an image such as ghcr.io/owner/name:1.0.0'
+    if [[ -n $frontend ]]; then ask frontend_port "$PORT_QUESTION" 3000 valid_port 'a whole number from 1 to 65535'; fi
   fi
 
   echo
@@ -635,39 +655,104 @@ action_install() {
 }
 
 action_upgrade() {
-  local directory target=Rayno
+  local directory service target=Rayno
   require_tools
   pick_installation
-  if [[ -n $(storefront_image "$directory") ]]; then choose target 'What do you want to upgrade?' Rayno Storefront; fi
-  if [[ $target == Storefront ]]; then upgrade_storefront; else upgrade_rayno; fi
+  service=$(frontend_service "$directory")
+  if [[ -n $service ]]; then choose target 'What do you want to upgrade?' Rayno Frontend; fi
+  if [[ $target == Frontend ]]; then upgrade_frontend; else upgrade_rayno; fi
 }
 
-upgrade_storefront() {
+upgrade_frontend() {
   local old image tag latest new
-  old=$(storefront_image "$directory")
+  old=$(frontend_image "$directory")
   [[ $old =~ ^([A-Za-z0-9._/:-]*[A-Za-z0-9]):([A-Za-z0-9_][A-Za-z0-9_.-]*)$ && ${BASH_REMATCH[2]} != */* ]] ||
-    die "the storefront image \"$old\" has no plain tag; change it in $directory/compose.yml"
+    die "the frontend image \"$old\" has no plain tag; change it in $directory/compose.yml"
   image=${BASH_REMATCH[1]} tag=${BASH_REMATCH[2]}
   latest=$(latest_tag "$image" 2>/dev/null) || latest=''
-  echo "Storefront: $image"
+  echo "Frontend: $image"
   echo "Current version: $tag. Newest version: ${latest:-unknown}."
-  ask new 'Upgrade to' "$latest" valid_tag 'an image tag such as 1.2.0'
-  # Some images are tagged v1.2.0; typing 1.2.0 is enough.
-  if [[ $latest == v* && $new == [0-9]* ]]; then new=v$new; fi
+  ask_tag 'Upgrade to'
   if [[ $new == "$tag" ]]; then
     echo "Already on $tag; nothing to do."
     return 0
   fi
   with_login "$image" docker pull "$image:$new" || die "could not download $new; nothing was changed"
-  set_storefront_image "$directory" "$image:$new" || die 'could not change the version'
-  # A storefront has no database of its own, so going back is safe.
-  if ! dc "$directory" up -d --no-deps --wait --wait-timeout 120 storefront; then
+  set_frontend_image "$directory" "$image:$new" || die 'could not change the version'
+  # The frontend has no database in this installation, so going back is safe.
+  if ! dc "$directory" up -d --no-deps --wait --wait-timeout 120 "$service"; then
     echo "$new did not start; going back to $tag." >&2
-    set_storefront_image "$directory" "$old"
-    dc "$directory" up -d --no-deps storefront
-    die "the storefront was not upgraded; it is on $tag"
+    set_frontend_image "$directory" "$old"
+    dc "$directory" up -d --no-deps "$service"
+    die "the frontend was not upgraded; it is on $tag"
   fi
-  echo "Storefront was $tag, now $new."
+  echo "Frontend was $tag, now $new."
+}
+
+# Everything before the restart of Caddy leaves the running site alone, and is undone when a step fails.
+action_add_frontend() {
+  local domain image latest new port scheme='' defaults=''
+  # Not local: undo_frontend also runs when the shell exits, for example on Ctrl+C.
+  directory='' frontend='' old_compose='' old_caddyfile=''
+  require_tools
+  pick_installation
+  [[ -z $(frontend_service "$directory") ]] || die 'this installation already has a frontend; use Upgrade'
+  domain=$(installation_domain)
+  [[ -n $domain ]] || die "cannot read the domain from $directory/api.env"
+  ! grep -qE "^([^#[:space:]].*[ /,])?(www\.)?${domain//./\\.}([ ,:{]|$)" "$directory/Caddyfile" ||
+    die "$directory/Caddyfile already has a site for $domain; remove it first"
+
+  ask image 'Frontend image (ghcr.io/owner/name)' '' valid_image 'an image such as ghcr.io/owner/name'
+  frontend=$image
+  if [[ ${image##*/} != *[:@]* ]]; then
+    latest=$(latest_tag "$image" 2>/dev/null) || latest=''
+    ask_tag 'Version'
+    frontend=$image:$new
+  fi
+  with_login "$image" docker pull "$frontend" || die "could not download $frontend; nothing was changed"
+  # Most images name their port.
+  port=$(docker image inspect --format '{{range $port, $_ := .Config.ExposedPorts}}{{println $port}}{{end}}' "$frontend" |
+    sed -n 's#^\([0-9]*\)/tcp.*#\1#p' | head -n 1)
+  ask port "$PORT_QUESTION" "${port:-3000}" valid_port 'a whole number from 1 to 65535'
+
+  old_compose=$(<"$directory/compose.yml") && old_caddyfile=$(<"$directory/Caddyfile") || die "cannot read $directory"
+  # Installations from older versions have no shared defaults.
+  if grep -q '&defaults' "$directory/compose.yml"; then defaults='    <<: *defaults'; fi
+  # Behind another web server Caddy serves plain HTTP; a bare name would make it ask for a certificate.
+  if grep -q '^http://' "$directory/Caddyfile"; then scheme=http://; fi
+
+  trap undo_frontend EXIT
+  render_frontend_service "$defaults" | sed -i '/^services:/r /dev/stdin' "$directory/compose.yml"
+  [[ -n $(frontend_service "$directory") ]] && dc "$directory" config -q || die "could not add the frontend to $directory/compose.yml"
+  dc "$directory" up -d --no-deps --wait --wait-timeout 120 frontend || die 'the frontend did not start'
+  echo "Waiting for the frontend to answer on port $port..."
+  dc "$directory" run --rm --no-deps -T caddy sh -c \
+    "for i in \$(seq 30); do nc -z -w 2 frontend $port && exit 0; sleep 2; done; exit 1" </dev/null ||
+    die "nothing answers on port $port of the frontend"
+  {
+    echo
+    site_open "$scheme$domain, ${scheme}www.$domain"
+    site_close "frontend:$port"
+  } >>"$directory/Caddyfile" || die "cannot write to $directory/Caddyfile"
+  dc "$directory" run --rm --no-deps -T caddy caddy validate --config /etc/caddy/Caddyfile </dev/null ||
+    die 'Caddy does not accept the new site'
+  trap - EXIT
+  # A restart, not a reload: after an edit Caddy may still hold the old file.
+  dc "$directory" restart caddy || die 'the frontend was added, but Caddy did not restart; choose Restart in the menu'
+
+  echo "Added $frontend. DNS records that must point to this server:"
+  printf '  %s\n' "$domain" "www.$domain"
+  if [[ -n $scheme ]]; then echo 'Another web server stands in front of this installation: forward both names to it there too.'; fi
+  echo "Settings of its own go under \"environment\" of \"frontend\" in $directory/compose.yml; then choose Restart."
+}
+
+undo_frontend() {
+  trap - EXIT
+  echo 'Undoing: the installation goes back to how it was.' >&2
+  dc "$directory" logs --tail 20 frontend >&2
+  dc "$directory" rm -sf frontend >/dev/null 2>&1
+  printf '%s\n' "$old_compose" >"$directory/compose.yml"
+  printf '%s\n' "$old_caddyfile" >"$directory/Caddyfile"
 }
 
 upgrade_rayno() {
@@ -697,13 +782,16 @@ upgrade_rayno() {
   echo "Was $current, now $version."
 }
 
+installation_domain() { sed -n 's#^RAYNO_API_PUBLIC_BASE_URL=https://api\.##p' "$directory/api.env"; }
+
 action_status() {
-  local directory domain storefront='' stamp=''
+  local directory domain service frontend='' stamp=''
   pick_installation
-  domain=$(sed -n 's#^RAYNO_API_PUBLIC_BASE_URL=https://api\.##p' "$directory/api.env")
-  if grep -q '^  storefront:' "$directory/compose.yml"; then storefront=yes; fi
+  domain=$(installation_domain)
+  service=$(frontend_service "$directory")
+  if [[ -n $service ]]; then frontend=$(frontend_image "$directory"); fi
   echo "Version: $(env_value "$directory/.env" RAYNO_VERSION) ($(env_value "$directory/.env" RAYNO_PROFILE))"
-  if [[ -n $storefront ]]; then echo "Storefront: $(storefront_image "$directory")"; fi
+  if [[ -n $frontend ]]; then echo "Frontend: $frontend"; fi
   if [[ -f $directory/backups/last-success ]]; then stamp=$(<"$directory/backups/last-success"); fi
   echo "Last backup: $([[ -n $stamp ]] && date -d "@$stamp" '+%Y-%m-%d %H:%M' || echo none)"
   echo 'Addresses:'
@@ -771,13 +859,14 @@ menu() {
   Rayno - what do you want to do?
 
   1) Install        new installation: brand, domain, edition
-  2) Upgrade        Rayno or the storefront, to the newest version
+  2) Upgrade        Rayno or the frontend, to the newest version
   3) Status         version, addresses, services, last backup
   4) Logs           follow the logs of a service
   5) Backup         back up the database and keys now
   6) Restart        restart or start the services
   7) Stop           take the site offline
-  8) Custom install also choose version, currency, ports, storefront
+  8) Custom install also choose version, currency, ports, frontend
+  9) Add frontend   serve your own site on the domain
   0) Exit
 
 END
@@ -791,6 +880,7 @@ END
       6) run_action action_restart ;;
       7) run_action action_stop ;;
       8) run_action action_install custom ;;
+      9) run_action action_add_frontend ;;
       0 | q) exit 0 ;;
       *) echo 'Enter a number from the list.' ;;
     esac

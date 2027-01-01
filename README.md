@@ -4,13 +4,14 @@ A menu that installs and runs Rayno on a Linux server. One Bash file; nothing to
 
 ```
 1) Install        new installation: brand, domain, edition
-2) Upgrade        Rayno or the storefront, to the newest version
+2) Upgrade        Rayno or the frontend, to the newest version
 3) Status         version, addresses, services, last backup
 4) Logs           follow the logs of a service
 5) Backup         back up the database and keys now
 6) Restart        restart or start the services
 7) Stop           take the site offline
-8) Custom install also choose version, currency, ports, storefront
+8) Custom install also choose version, currency, ports, frontend
+9) Add frontend   serve your own site on the domain
 ```
 
 ## Install
@@ -19,7 +20,7 @@ Requirements: Linux, Bash 4+, Docker with Compose v2.20+, openssl, ports 80 and 
 obtains TLS certificates).
 
 1. Point DNS `api.`, `dash.`, `console.` and `storage.` of the domain at the server (plus the domain and `www.` with a
-   storefront).
+   frontend).
 2. Once per server:
 
    ```bash
@@ -33,10 +34,15 @@ obtains TLS certificates).
 From then on `sudo rayno` opens the menu. It loads the newest version from this repository every time, so there is nothing to
 update; when GitHub does not answer it uses the last one it got. It finds the installations in `/opt` itself.
 
-**Upgrade** asks what to upgrade when there is a storefront, and takes the newest version on Enter. Rayno is backed up first;
-a storefront that does not start goes back to the version it had.
+**Upgrade** asks what to upgrade when there is a frontend, and takes the newest version on Enter. Rayno is backed up first;
+a frontend that does not start goes back to the version it had.
 
-**Install** takes the newest release, currency IRT, ports 80 and 443 and no storefront; **Custom install** asks for each.
+**Add frontend** puts any website you have as a Docker image on the domain and `www.`: a shop, a blog, a company site. It asks
+for the image, its version and the port it listens on, and undoes everything when the site does not answer. The frontend
+reaches the API at `RAYNO_API_URL`. Its other settings go under `environment` of `frontend` in `compose.yml`; choose
+**Restart** afterwards.
+
+**Install** takes the newest release, currency IRT, ports 80 and 443 and no frontend; **Custom install** asks for each.
 The currency cannot be changed after the first start. Other ports only work when a proxy in front forwards the internet's 80
 and 443 to them, because Let's Encrypt connects on those.
 
@@ -46,7 +52,8 @@ CDN's address: point DNS straight at the server until setup is done.
 ### The token
 
 A classic personal access token with `read:packages` and nothing else. Never add `repo`: that gives source code, with write
-access, to anyone who gets into the server. Only the Rayno images need it, not this menu. Docker keeps the token in `/root/.docker/config.json`. Use one per server, so it
+access, to anyone who gets into the server. Only the images need it, not this menu. Docker keeps one login per registry, so a private frontend on
+`ghcr.io` must be readable with the same token. Docker keeps the token in `/root/.docker/config.json`. Use one per server, so it
 can be revoked alone. When it expires, the menu asks for a new one.
 
 ## What it writes

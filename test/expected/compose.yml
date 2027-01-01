@@ -79,7 +79,7 @@ services:
     environment:
       RAYNO_API_BASE_URL: https://api.example.com
 
-  storefront:
+  frontend:
     image: ghcr.io/x/y:1
     <<: *defaults
     restart: unless-stopped

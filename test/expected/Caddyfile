@@ -32,5 +32,5 @@ storage.example.com {
 
 example.com, www.example.com {
 	header Strict-Transport-Security "max-age=31536000"
-	reverse_proxy storefront:3000
+	reverse_proxy frontend:3000
 }

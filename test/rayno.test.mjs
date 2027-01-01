@@ -23,6 +23,7 @@ echo "$*" >>"$FAKE_LOG"
 case "$*" in
   'compose version --short') echo "\${FAKE_COMPOSE:-2.29.1}" ;;
   *"\${FAKE_FAIL:-no such call}"*) exit 1 ;;
+  'image inspect '*) echo "\${FAKE_PORT:-}" ;;
 esac
 `,
   );
@@ -46,6 +47,7 @@ esac
   const file = (name) => readFileSync(`${root}/opt/${name}`, 'utf8');
   return {
     file,
+    write: (name, text) => writeFileSync(`${root}/opt/${name}`, text),
     has: (name) => existsSync(`${root}/opt/${name}`),
     calls: () => (existsSync(`${root}/log`) ? readFileSync(`${root}/log`, 'utf8').trim().split('\n') : []),
     /** Opens the menu and types the given lines. */
@@ -72,9 +74,9 @@ esac
   };
 }
 
-// Custom install, brand, domain, edition 2 = shop, registry, version, address, ports, currency 2 = IRR, storefront.
-const install = ({ brand = 'acme', address = '', storefront = '' } = {}) =>
-  ['8', brand, 'example.com', '2', '', '0.1.0', address, '', '8443', '2', storefront, '', '0'];
+// Custom install, brand, domain, edition 2 = shop, registry, version, address, ports, currency 2 = IRR, frontend (and its port).
+const install = ({ brand = 'acme', address = '', frontend = '' } = {}) =>
+  ['8', brand, 'example.com', '2', '', '0.1.0', address, '', '8443', '2', frontend, ...(frontend ? [''] : []), '', '0'];
 
 test('a normal install asks for brand, domain and edition only', (t) => {
   const host = server(t);
@@ -99,7 +101,7 @@ test('a normal install asks for what it cannot work out', (t) => {
 
 test('writes the complete files of an installation', (t) => {
   const host = server(t);
-  const output = host.type(install({ address: '1.2.3.4, 2001:db8::1', storefront: 'ghcr.io/x/y:1' }));
+  const output = host.type(install({ address: '1.2.3.4, 2001:db8::1', frontend: 'ghcr.io/x/y:1' }));
   assert.match(output, /Started\. Finish setup at https:\/\/dash\.example\.com/);
   const env = parseEnv(host.file('acme/.env'));
   const api = parseEnv(host.file('acme/api.env'));
@@ -130,11 +132,11 @@ test('writes the complete files of an installation', (t) => {
   assert.equal(new Set(Object.values(secrets)).size, 9);
 });
 
-test('leaves out the storefront and the setup guard when they are not wanted', (t) => {
+test('leaves out the frontend and the setup guard when they are not wanted', (t) => {
   const host = server(t);
   host.type(install({ brand: 'ab', address: 'any' }));
-  assert.ok(!host.file('ab/compose.yml').includes('storefront:'));
-  assert.ok(!host.file('ab/Caddyfile').includes('storefront:3000'));
+  assert.ok(!host.file('ab/compose.yml').includes('frontend:'));
+  assert.ok(!host.file('ab/Caddyfile').includes('frontend:3000'));
   assert.ok(!host.file('ab/Caddyfile').includes('@setup'));
   // S3 bucket names need three characters.
   assert.equal(parseEnv(host.file('ab/api.env')).RAYNO_S3_BUCKET, 'ab-media');
@@ -178,33 +180,99 @@ test('upgrade takes the newest version on Enter, and does nothing when already t
   assert.ok(!host.calls().slice(earlier).some((call) => /pull|backup|up -d/.test(call)));
 });
 
-const shop = { storefront: 'ghcr.io/x/shop.site:v1.0.0' };
+const shop = { frontend: 'ghcr.io/x/shop.site:v1.0.0' };
 
-test('upgrade of the storefront takes its newest version and leaves Rayno alone', (t) => {
+test('upgrade of the frontend takes its newest version and leaves Rayno alone', (t) => {
   const host = server(t);
   host.type(install(shop));
   const env = host.file('acme/.env');
   const compose = host.file('acme/compose.yml');
   const earlier = host.calls().length;
-  assert.match(host.type(['2', '2', '', '', '0']), /Storefront was v1\.0\.0, now v1\.10\.0/);
+  assert.match(host.type(['2', '2', '', '', '0']), /Frontend was v1\.0\.0, now v1\.10\.0/);
   assert.equal(host.file('acme/.env'), env);
   assert.equal(host.file('acme/compose.yml'), compose.replace('shop.site:v1.0.0', 'shop.site:v1.10.0'));
   assert.deepEqual(host.calls().slice(earlier).filter((call) => !/version|info/.test(call)), [
-    'pull ghcr.io/x/shop.site:v1.10.0', 'compose up -d --no-deps --wait --wait-timeout 120 storefront',
+    'pull ghcr.io/x/shop.site:v1.10.0', 'compose up -d --no-deps --wait --wait-timeout 120 frontend',
   ]);
   assert.match(host.type(['2', '2', '1.9.0', '', '0']), /now v1\.9\.0/);
   assert.match(host.type(['2', '1', '', '', '', '0']), /Was 0\.1\.0, now 1\.10\.0/);
 });
 
-test('a storefront that does not start goes back to the running version', (t) => {
+test('a frontend that does not start goes back to the running version', (t) => {
   const host = server(t);
   host.type(install(shop));
   const compose = host.file('acme/compose.yml');
   assert.match(host.type(['2', '2', '', '', '0'], { FAKE_FAIL: '--wait-timeout 120' }), /not upgraded; it is on v1\.0\.0/);
   assert.equal(host.file('acme/compose.yml'), compose);
-  assert.equal(host.calls().at(-1), 'compose up -d --no-deps storefront');
+  assert.equal(host.calls().at(-1), 'compose up -d --no-deps frontend');
   assert.match(host.type(['2', '2', '', 'n', '', '0'], { FAKE_FAIL: 'pull ghcr.io' }), /nothing was changed/);
   assert.equal(host.file('acme/compose.yml'), compose);
+});
+
+const changes = (calls) => calls.filter((call) => !/version|info|inspect/.test(call));
+
+test('adds a frontend to an installation, as a custom install would write it', (t) => {
+  const host = server(t);
+  host.type(install());
+  const earlier = host.calls().length;
+  const output = host.type(['9', 'ghcr.io/x/shop.site', '', '', '', '0'], { FAKE_PORT: '8080/tcp' });
+  assert.match(output, /Added ghcr\.io\/x\/shop\.site:v1\.10\.0/);
+  const calls = changes(host.calls().slice(earlier));
+  assert.equal(calls[0], 'pull ghcr.io/x/shop.site:v1.10.0');
+  assert.equal(calls[2], 'compose up -d --no-deps --wait --wait-timeout 120 frontend');
+  assert.match(calls[3], /nc -z -w 2 frontend 8080/);
+  assert.match(calls[4], /caddy validate/);
+  assert.equal(calls[5], 'compose restart caddy');
+  assert.match(
+    host.file('acme/compose.yml'),
+    /\nservices:\n  frontend:\n    image: ghcr\.io\/x\/shop\.site:v1\.10\.0\n    <<: \*defaults\n    restart: unless-stopped\n[^]*?      - api\n\n  caddy:\n/,
+  );
+  assert.ok(host.file('acme/Caddyfile').endsWith(
+    '}\n\nexample.com, www.example.com {\n\theader Strict-Transport-Security "max-age=31536000"\n\treverse_proxy frontend:8080\n}\n',
+  ));
+  assert.match(host.type(['3', '', '0']), /Frontend: ghcr\.io\/x\/shop\.site:v1\.10\.0\n[^]*  www\.example\.com\n/);
+  assert.match(host.type(['9', '', '0']), /already has a frontend/);
+  assert.match(host.type(['2', '2', '1.9.0', '', '0']), /Frontend was v1\.10\.0, now v1\.9\.0/);
+});
+
+test('a frontend that cannot be added leaves no trace', (t) => {
+  const host = server(t);
+  host.type(install());
+  const before = [host.file('acme/compose.yml'), host.file('acme/Caddyfile')];
+  for (const fail of ['config -q', '--wait-timeout 120', 'nc -z', 'caddy validate']) {
+    assert.match(host.type(['9', 'nginx:1', '', '', '0'], { FAKE_FAIL: fail }), /Undoing/, fail);
+    assert.deepEqual([host.file('acme/compose.yml'), host.file('acme/Caddyfile')], before, fail);
+  }
+  assert.match(host.type(['9', 'nginx:1', 'n', '', '0'], { FAKE_FAIL: 'pull nginx' }), /from docker\.io failed[^]*nothing was changed/);
+  assert.ok(!host.calls().includes('compose restart caddy'));
+});
+
+test('adds a frontend to old and proxied installations', (t) => {
+  const host = server(t);
+  host.type(install());
+  host.write('acme/compose.yml', host.file('acme/compose.yml').replace('x-defaults: &defaults', 'x-defaults:').replaceAll('    <<: *defaults\n', ''));
+  host.write('acme/Caddyfile', host.file('acme/Caddyfile').replaceAll(/^(?=[a-z])/gm, 'http://'));
+  assert.match(host.type(['9', 'nginx:1', '', '', '0']), /Another web server/);
+  assert.ok(!host.file('acme/compose.yml').includes('*defaults'));
+  assert.match(host.file('acme/Caddyfile'), /\nhttp:\/\/example\.com, http:\/\/www\.example\.com \{\n[^}]*frontend:3000\n\}\n$/);
+});
+
+test('keeps a site the owner already put on the domain', (t) => {
+  for (const site of ['example.com {', 'http://example.com {', 'www.example.com, example.com {']) {
+    const host = server(t);
+    host.type(install());
+    host.write('acme/Caddyfile', `${host.file('acme/Caddyfile')}\n${site}\n}\n`);
+    assert.match(host.type(['9', '', '0']), /already has a site for example\.com/, site);
+  }
+});
+
+test('still upgrades a frontend installed under its old name', (t) => {
+  const host = server(t);
+  host.type(install(shop));
+  host.write('acme/compose.yml', host.file('acme/compose.yml').replace('  frontend:', '  storefront:'));
+  assert.match(host.type(['2', '2', '', '', '0']), /Frontend was v1\.0\.0, now v1\.10\.0/);
+  assert.ok(host.calls().includes('compose up -d --no-deps --wait --wait-timeout 120 storefront'));
+  assert.match(host.file('acme/compose.yml'), /  storefront:\n    image: \S+:v1\.10\.0\n/);
 });
 
 test('a failed backup stops the upgrade and returns to the menu', (t) => {

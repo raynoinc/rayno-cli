@@ -16,8 +16,8 @@ fetch() {
 }
 
 # The second address is for networks that block the first.
-if fetch https://raw.githubusercontent.com/raynoinc/rayno-cli/stable/rayno ||
-  fetch -H 'Accept: application/vnd.github.raw' https://api.github.com/repos/raynoinc/rayno-cli/contents/rayno?ref=stable; then
+if fetch https://raw.githubusercontent.com/raynoinc/rayno-cli/main/rayno ||
+  fetch -H 'Accept: application/vnd.github.raw' https://api.github.com/repos/raynoinc/rayno-cli/contents/rayno; then
   mv -f "$new" "$menu"
 elif [[ -f $menu ]]; then
   echo "GitHub did not answer; using the menu of $(date -r "$menu" '+%Y-%m-%d')." >&2
